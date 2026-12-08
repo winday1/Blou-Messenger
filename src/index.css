@@ -1,0 +1,178 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --blou-black: #080808;
+    --blou-white: #ffffff;
+    --blou-surface: #f5f5f5;
+    --blou-secondary: #8a8a8a;
+    --blou-border: #eaeaea;
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  .dark {
+    --blou-black: #ffffff;
+    --blou-white: #080808;
+    --blou-surface: #141414;
+    --blou-secondary: #8a8a8a;
+    --blou-border: #242424;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+}
+
+.font-billabong {
+  font-family: 'Grand Hotel', cursive;
+  letter-spacing: 0.01em;
+}
+
+.font-mono-tabular {
+  font-family: 'JetBrains Mono', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Subtle clean scrollbars */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(138, 138, 138, 0.25);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(138, 138, 138, 0.45);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+@keyframes blou-splash-contour {
+  0% {
+    stroke-dashoffset: 100;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes blou-splash-emoji-in {
+  0% {
+    opacity: 0;
+    transform: scale(0.84);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes blou-splash-eye-open {
+  0%,
+  12% {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+  26%,
+  66% {
+    opacity: 0;
+    transform: scaleY(0.08);
+  }
+  84%,
+  100% {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+}
+
+@keyframes blou-splash-eye-wink {
+  0%,
+  16% {
+    opacity: 0;
+    transform: scaleY(0.65);
+  }
+  28%,
+  66% {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+  80%,
+  100% {
+    opacity: 0;
+    transform: scaleY(0.65);
+  }
+}
+
+@keyframes blou-splash-brow-wink {
+  0%,
+  12% {
+    transform: translateY(0px);
+  }
+  28%,
+  64% {
+    transform: translateY(10px);
+  }
+  84%,
+  100% {
+    transform: translateY(0px);
+  }
+}
+
+.blou-splash-contour {
+  stroke-dasharray: 100;
+  stroke-dashoffset: 100;
+  animation: blou-splash-contour 920ms cubic-bezier(0.42, 0, 0.2, 1) 40ms forwards;
+}
+
+.blou-splash-emoji {
+  opacity: 0;
+  transform-origin: 500px 474px;
+  animation: blou-splash-emoji-in 320ms cubic-bezier(0.22, 1, 0.36, 1) 900ms forwards;
+}
+
+.blou-splash-eye-open {
+  transform-origin: 584px 472px;
+  animation: blou-splash-eye-open 560ms cubic-bezier(0.4, 0, 0.2, 1) 1220ms both;
+}
+
+.blou-splash-eye-wink {
+  transform-origin: 584px 472px;
+  animation: blou-splash-eye-wink 560ms cubic-bezier(0.4, 0, 0.2, 1) 1220ms both;
+}
+
+.blou-splash-brow-wink {
+  animation: blou-splash-brow-wink 560ms cubic-bezier(0.4, 0, 0.2, 1) 1220ms both;
+}
+

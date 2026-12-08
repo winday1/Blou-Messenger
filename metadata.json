@@ -1,0 +1,6 @@
+{
+  "name": "BLOU",
+  "description": "BLOU — Connecter autrement. Application internationale de communication instantanée : messagerie temps réel, appels audio/vidéo WebRTC, Moments, Communautés et BLOU AI.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

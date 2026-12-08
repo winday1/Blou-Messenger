@@ -1,0 +1,6 @@
+{
+  "appId": "com.blou.app",
+  "appName": "BLOU",
+  "webDir": "dist",
+  "bundledWebRuntime": false
+}
