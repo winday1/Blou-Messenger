@@ -2,6 +2,7 @@ import {
   Camera,
   CameraOff,
   Check,
+  Clock,
   Eye,
   Globe,
   Heart,
@@ -40,6 +41,16 @@ import {
 } from '../../services/live';
 import type { LiveComment, LiveReactionEmoji, LiveSession, LiveStatus, UserProfile } from '../../types/blou';
 import { Avatar } from '../Avatar';
+import { LiveBadgeChip } from './LiveBadgeChip';
+
+function formatStudioDuration(startedAt?: string | null): string {
+  if (!startedAt) return '00:00:00';
+  const sec = Math.max(0, Math.floor((Date.now() - new Date(startedAt).getTime()) / 1000));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  return [h, m, s].map((v) => String(v).padStart(2, '0')).join(':');
+}
 
 interface LiveBroadcastStudioProps {
   initialSession: LiveSession;
@@ -90,6 +101,8 @@ export function LiveBroadcastStudio({
   const [busyStatus, setBusyStatus] = useState(false);
   const [copiedShare, setCopiedShare] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [elapsedText, setElapsedText] = useState(() => formatStudioDuration(initialSession.startedAt));
+  const [floatingReactions, setFloatingReactions] = useState<Array<{ id: string; symbol: string }>>([]);
   const commentsScrollRef = useRef<HTMLDivElement | null>(null);
 
   const isCreator = user?.id === session.creatorId;
@@ -105,6 +118,23 @@ export function LiveBroadcastStudio({
     setSession(initialSession);
     setEditTitle(initialSession.title);
   }, [initialSession]);
+
+  useEffect(() => {
+    setElapsedText(formatStudioDuration(session.startedAt));
+    if (session.status !== 'LIVE' || !session.startedAt) return;
+    const timer = window.setInterval(() => {
+      setElapsedText(formatStudioDuration(session.startedAt));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [session.startedAt, session.status]);
+
+  const spawnFloatingSymbol = (symbol: string) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setFloatingReactions((prev) => [...prev.slice(-10), { id, symbol }]);
+    window.setTimeout(() => {
+      setFloatingReactions((prev) => prev.filter((item) => item.id !== id));
+    }, 2200);
+  };
 
   // Lock page background scroll while full-screen broadcast studio is mounted
   useEffect(() => {
@@ -197,6 +227,19 @@ export function LiveBroadcastStudio({
         setComments((prev) => prev.filter((c) => c.id !== payload.commentId));
       } else if (event === 'live:reaction' && payload.liveId === session.id) {
         setSession((prev) => ({ ...prev, reactionCounts: payload.counts || prev.reactionCounts }));
+        if (payload.reaction) {
+          spawnFloatingSymbol(payload.reaction);
+        }
+      } else if (event === 'live:cheer' && payload.liveId === session.id) {
+        setSession((prev) => ({
+          ...prev,
+          cheerTotal: payload.cheerTotal ?? prev.cheerTotal,
+          creatorBadge: payload.creatorBadge ?? prev.creatorBadge,
+        }));
+        spawnFloatingSymbol(`★ +${payload.points || 10}`);
+        if (payload.senderName) {
+          setFeedback(`${payload.senderName} a envoyé ★ +${payload.points || 10}`);
+        }
       } else if (event === 'live:updated' && payload.id === session.id) {
         setSession(payload);
       }
@@ -489,6 +532,7 @@ export function LiveBroadcastStudio({
 
   const handleReaction = async (reaction: LiveReactionEmoji) => {
     setShowReactionTray(false);
+    spawnFloatingSymbol(reaction);
     try {
       const res = await LiveCommentService.sendReaction(session.id, reaction);
       setSession((prev) => ({ ...prev, reactionCounts: res.counts }));
@@ -664,20 +708,28 @@ export function LiveBroadcastStudio({
       {/* TOP OVERLAY BAR */}
       <header className="absolute inset-x-0 top-0 z-20 pt-safe">
         <div className="max-w-6xl mx-auto w-full px-3 sm:px-6 pt-3 pb-2 flex items-start justify-between gap-2">
-          {/* Creator Info, LIVE Status & Viewer Count */}
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="flex items-center gap-2 bg-black/40 backdrop-blur-md border border-white/15 rounded-full py-1 pl-1 pr-3 min-w-0">
+          {/* Creator Info, Badge, Duration, LIVE Status & Viewer Count */}
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <div className="flex items-center gap-2 bg-black/45 backdrop-blur-md border border-white/15 rounded-full py-1 pl-1 pr-3 min-w-0">
               <Avatar
                 src={session.creator?.avatarUrl || user?.avatarUrl}
                 name={creatorFullName}
                 size="sm"
               />
               <div className="min-w-0">
-                <p className="text-xs font-semibold leading-tight truncate max-w-[125px] sm:max-w-[220px]">
-                  {session.title}
-                </p>
-                <p className="text-[10px] text-white/75 truncate leading-tight">
-                  {creatorFullName}
+                <div className="flex items-center gap-1.5">
+                  <p className="text-xs font-semibold leading-tight truncate max-w-[115px] sm:max-w-[190px]">
+                    {session.title}
+                  </p>
+                  <LiveBadgeChip badge={session.creatorBadge} variant="overlay" showPoints />
+                </div>
+                <p className="text-[10px] text-white/75 truncate leading-tight inline-flex items-center gap-1.5">
+                  <span>{creatorFullName}</span>
+                  {session.status === 'LIVE' && (
+                    <span className="font-mono-tabular inline-flex items-center gap-0.5">
+                      · <Clock className="w-2.5 h-2.5" /> {elapsedText}
+                    </span>
+                  )}
                 </p>
               </div>
             </div>
@@ -708,8 +760,17 @@ export function LiveBroadcastStudio({
             )}
           </div>
 
-          {/* Top Right: Live Settings + Close (X) */}
+          {/* Top Right: Active Viewers Strip + Live Settings + Close (X) */}
           <div className="flex items-center gap-2 shrink-0">
+            {session.activeViewers && session.activeViewers.length > 0 && (
+              <div className="hidden sm:flex items-center -space-x-2 pr-1">
+                {session.activeViewers.slice(0, 4).map((v) => (
+                  <div key={v.id} className="ring-2 ring-[#080808] rounded-full">
+                    <Avatar src={v.avatarUrl} name={`${v.firstName} ${v.lastName}`.trim() || 'BLOU'} size="xs" />
+                  </div>
+                ))}
+              </div>
+            )}
             <button
               type="button"
               onClick={() => setActiveSheet((s) => (s === 'settings' ? 'none' : 'settings'))}
@@ -824,6 +885,18 @@ export function LiveBroadcastStudio({
         </button>
       </aside>
 
+      {/* RISING FLOATING REACTIONS STREAM */}
+      <div className="pointer-events-none fixed right-16 sm:right-24 bottom-24 z-20 flex flex-col items-end gap-1">
+        {floatingReactions.map((item) => (
+          <span
+            key={item.id}
+            className="blou-reaction-float inline-flex items-center justify-center px-2.5 py-1 rounded-full bg-black/55 backdrop-blur-sm border border-white/20 text-sm font-semibold text-white"
+          >
+            {item.symbol}
+          </span>
+        ))}
+      </div>
+
       {/* BOTTOM OVERLAY: REALTIME COMMENTS FEED + BOTTOM CONTROL BAR */}
       <footer className="absolute inset-x-0 bottom-0 z-20 pb-safe">
         <div className="max-w-6xl mx-auto w-full px-3 sm:px-6 pb-3 space-y-2.5">
@@ -868,20 +941,21 @@ export function LiveBroadcastStudio({
                 comments.map((c) => (
                   <div
                     key={c.id}
-                    className="inline-flex items-start gap-2 max-w-full bg-black/35 backdrop-blur-sm rounded-xl px-2.5 py-1.5"
+                    className="inline-flex items-start gap-2 max-w-full bg-black/40 backdrop-blur-sm border border-white/10 rounded-xl px-2.5 py-1.5"
                   >
                     <Avatar
                       src={c.author?.avatarUrl}
                       name={`${c.author?.firstName || ''} ${c.author?.lastName || ''}`.trim() || 'BLOU'}
-                      size="sm"
+                      size="xs"
                     />
                     <div className="min-w-0 flex-1">
-                      <p className="text-xs leading-snug break-words">
-                        <span className="font-semibold text-white/90 mr-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs leading-snug break-words">
+                        <LiveBadgeChip badge={c.authorBadge} variant="overlay" showVerified={false} />
+                        <span className="font-semibold text-white/95">
                           {c.author?.firstName || c.author?.username}
                         </span>
-                        <span className="text-white/95">{c.content}</span>
-                      </p>
+                        <span className="text-white/90">{c.content}</span>
+                      </div>
                     </div>
 
                     {isHostOrCohost && (

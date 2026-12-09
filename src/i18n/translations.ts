@@ -68,7 +68,6 @@ export interface TranslationStrings {
     online: string;
     offline: string;
     reconnecting: string;
-    blouAi: string;
     callAudio: string;
     callVideo: string;
     emptyList: string;
@@ -247,10 +246,21 @@ export interface TranslationStrings {
     viewers: string;
     viewerSingular: string;
     followers: string;
+    storiesTitle: string;
+    addStory: string;
+    myStory: string;
+    whatsNew: string;
+    liveChannels: string;
+    popularCreators: string;
+    eventsTitle: string;
+    cheerLabel: string;
+    shareWithFriend: string;
+    welcomePrefix: string;
     emptyLiveNow: string;
     emptyPopular: string;
     emptyUpcoming: string;
     emptyCreators: string;
+    emptyStories: string;
     categories: {
       education: string;
       technology: string;
@@ -353,19 +363,18 @@ const fr: TranslationStrings = {
     title: 'Discussions',
     selectConversation: 'Sélectionnez une discussion',
     selectHint: 'Choisissez une conversation ou recherchez un BLOU ID pour commencer.',
-    typeMessage: 'Écrire un message...',
+    typeMessage: 'Écrire un message…',
     send: 'Envoyer',
     replyingTo: 'En réponse à',
     editingMessage: 'Modification du message',
     pinnedMessages: 'Messages épinglés',
     starredMessages: 'Messages favoris',
     searchInChat: 'Rechercher dans la conversation',
-    typing: 'est en train d’écrire...',
+    typing: 'écrit...',
     offlineQueue: 'En attente de synchronisation',
     online: 'Connecté',
     offline: 'Hors connexion',
     reconnecting: 'Reconnexion...',
-    blouAi: 'BLOU AI',
     callAudio: 'Appel audio',
     callVideo: 'Appel vidéo',
     emptyList: 'Aucune discussion pour le moment.',
@@ -544,10 +553,21 @@ const fr: TranslationStrings = {
     viewers: 'spectateurs',
     viewerSingular: 'spectateur',
     followers: 'abonnés',
+    storiesTitle: 'Stories & Directs',
+    addStory: 'Ajouter',
+    myStory: 'Votre story',
+    whatsNew: 'À la une',
+    liveChannels: 'Chaînes en direct',
+    popularCreators: 'Créateurs populaires',
+    eventsTitle: 'Événements & Prochains directs',
+    cheerLabel: 'Encourager',
+    shareWithFriend: 'Partager avec un ami',
+    welcomePrefix: 'Bonjour,',
     emptyLiveNow: 'Aucun direct n’est en cours en ce moment.',
     emptyPopular: 'Aucun direct populaire disponible pour le moment.',
     emptyUpcoming: 'Aucun prochain direct programmé.',
     emptyCreators: 'Aucun créateur trouvé pour cette recherche.',
+    emptyStories: 'Publiez une story photo, vidéo ou texte pendant 24 h.',
     categories: {
       education: 'Éducation',
       technology: 'Technologie',
@@ -649,12 +669,11 @@ const en: TranslationStrings = {
     pinnedMessages: 'Pinned messages',
     starredMessages: 'Starred messages',
     searchInChat: 'Search in chat',
-    typing: 'is typing...',
+    typing: 'typing...',
     offlineQueue: 'Queued for sync',
     online: 'Connected',
     offline: 'Offline',
     reconnecting: 'Reconnecting...',
-    blouAi: 'BLOU AI',
     callAudio: 'Audio call',
     callVideo: 'Video call',
     emptyList: 'No conversations yet.',
@@ -833,10 +852,21 @@ const en: TranslationStrings = {
     viewers: 'viewers',
     viewerSingular: 'viewer',
     followers: 'followers',
+    storiesTitle: 'Stories & Live',
+    addStory: 'Add Story',
+    myStory: 'Your Story',
+    whatsNew: "What's New",
+    liveChannels: 'Live Channels',
+    popularCreators: 'Popular Creators',
+    eventsTitle: 'Events & Upcoming Lives',
+    cheerLabel: 'Cheer',
+    shareWithFriend: 'Share with Friend',
+    welcomePrefix: 'Welcome,',
     emptyLiveNow: 'No live broadcast is active right now.',
     emptyPopular: 'No popular lives available yet.',
     emptyUpcoming: 'No upcoming scheduled lives.',
     emptyCreators: 'No creators found for this search.',
+    emptyStories: 'Share a photo, video or text story for 24h.',
     categories: {
       education: 'Education',
       technology: 'Technology',
@@ -888,7 +918,7 @@ const es: TranslationStrings = {
     continueWithGoogle: 'Continuar con Google',
     forgotPassword: '¿Olvidaste tu contraseña?',
   },
-  chats: { ...en.chats, title: 'Chats', typeMessage: 'Escribe un mensaje...', send: 'Enviar', online: 'Conectado', offline: 'Sin conexión' },
+  chats: { ...en.chats, title: 'Chats', typeMessage: 'Escribe un mensaje...', send: 'Enviar', typing: 'escribiendo...', online: 'Conectado', offline: 'Sin conexión' },
   circles: {
     ...en.circles,
     title: 'Circles',
@@ -927,7 +957,7 @@ const pt: TranslationStrings = {
     continueWithGoogle: 'Continuar com Google',
     forgotPassword: 'Esqueceu a senha?',
   },
-  chats: { ...en.chats, title: 'Conversas', typeMessage: 'Escreva uma mensagem...', send: 'Enviar', online: 'Conectado', offline: 'Sem conexão' },
+  chats: { ...en.chats, title: 'Conversas', typeMessage: 'Escreva uma mensagem...', send: 'Enviar', typing: 'digitando...', online: 'Conectado', offline: 'Sem conexão' },
   circles: {
     ...en.circles,
     title: 'Circles',
@@ -966,7 +996,7 @@ const sw: TranslationStrings = {
     continueWithGoogle: 'Endelea na Google',
     forgotPassword: 'Umesahau nenosiri?',
   },
-  chats: { ...en.chats, title: 'Mazungumzo', typeMessage: 'Andika ujumbe...', send: 'Tuma', online: 'Imeunganishwa', offline: 'Nje ya mtandao' },
+  chats: { ...en.chats, title: 'Mazungumzo', typeMessage: 'Andika ujumbe...', send: 'Tuma', typing: 'anaandika...', online: 'Imeunganishwa', offline: 'Nje ya mtandao' },
   circles: {
     ...en.circles,
     title: 'Circles',

@@ -42,6 +42,8 @@ export const INITIAL_LIVE_STATE: LiveWorkspaceState = {
     discoverCreators: [],
     mySessions: [],
     myInvitations: [],
+    stories: [],
+    myBadge: null,
   },
   loadingOverview: false,
   currentSession: null,

@@ -1,21 +1,22 @@
 import crypto from 'node:crypto';
 import { db } from './db.ts';
+import { buildPermanentAvatarPublicUrl, hasStoredFileBackup, resolveSafeUploadPath } from './uploads.ts';
 
 const BLOU_ID_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 
 export function generateBlouIdCandidate(): string {
-  let part1 = '';
-  let part2 = '';
-  for (let i = 0; i < 4; i++) {
-    part1 += BLOU_ID_ALPHABET[crypto.randomInt(0, BLOU_ID_ALPHABET.length)];
-    part2 += BLOU_ID_ALPHABET[crypto.randomInt(0, BLOU_ID_ALPHABET.length)];
-  }
-  return `BLU-${part1}-${part2}`;
+  const num = crypto.randomInt(100000, 1000000); // 6 digits, e.g. 482917
+  return `BLOU-${num}`;
 }
 
 export function generateUniqueBlouId(): string {
-  for (let attempt = 0; attempt < 25; attempt++) {
+  for (let attempt = 0; attempt < 50; attempt++) {
     const candidate = generateBlouIdCandidate();
+    const exists = db.prepare('SELECT 1 FROM profiles WHERE UPPER(blou_id) = UPPER(?)').get(candidate);
+    if (!exists) return candidate;
+  }
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const candidate = `BLOU-${crypto.randomInt(1000000, 10000000)}`;
     const exists = db.prepare('SELECT 1 FROM profiles WHERE UPPER(blou_id) = UPPER(?)').get(candidate);
     if (!exists) return candidate;
   }
@@ -86,6 +87,24 @@ export function formatProfile(row: Record<string, any>, viewerId?: string) {
     settings.privacy_last_seen === 'everyone' ||
     (settings.privacy_last_seen === 'contacts' && contact);
 
+  const rawAvatar = row.avatar_url ? String(row.avatar_url).trim() : null;
+  const storageAvatarPublic = buildPermanentAvatarPublicUrl(row.avatar_storage_path);
+  let resolvedAvatar: string | null = rawAvatar;
+  if (rawAvatar && rawAvatar.startsWith('/uploads/')) {
+    if (resolveSafeUploadPath(rawAvatar) || hasStoredFileBackup(rawAvatar)) {
+      resolvedAvatar = rawAvatar;
+    } else if (storageAvatarPublic) {
+      resolvedAvatar = storageAvatarPublic;
+    } else if (row.avatar_storage_path || (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL)) {
+      // Keep /uploads/... so handleServeUpload can recover & cache from Supabase Storage on request
+      resolvedAvatar = rawAvatar;
+    } else {
+      resolvedAvatar = null;
+    }
+  } else if (!rawAvatar && storageAvatarPublic) {
+    resolvedAvatar = storageAvatarPublic;
+  }
+
   return {
     id: row.id,
     firstName: row.first_name,
@@ -96,7 +115,7 @@ export function formatProfile(row: Record<string, any>, viewerId?: string) {
     countryCode: row.country_code,
     city: row.city || '',
     bio: row.bio || '',
-    avatarUrl: canSeePhoto ? row.avatar_url : null,
+    avatarUrl: canSeePhoto ? resolvedAvatar : null,
     isOnline: canSeeOnline ? Boolean(row.is_online) : false,
     lastSeenAt: canSeeLastSeen ? row.last_seen_at : null,
     createdAt: row.created_at,

@@ -6,7 +6,6 @@ import dotenv from 'dotenv';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
-import { runBlouAiTextTask, transcribeVoiceFile } from './server/ai.ts';
 import {
   type AuthRequest,
   createSession,
@@ -14,6 +13,7 @@ import {
   hashPassword,
   hashToken,
   requireAuth,
+  validatePasswordRequirements,
   verifyPassword,
   verifySessionToken,
 } from './server/auth.ts';
@@ -30,7 +30,34 @@ import {
 import { hasBackendEmailTransport, sendBlouOtpEmail } from './server/mailer.ts';
 import { enrichUserWithConnection, registerConnectionRoutes } from './server/connections.ts';
 import { registerLiveRoutes } from './server/live.ts';
-import { resolveSafeUploadPath, uploadMiddleware, uploadsDir } from './server/uploads.ts';
+import {
+  buildSafeUploadWritePath,
+  buildPermanentAvatarPublicUrl,
+  fetchFromSupabaseStorage,
+  getStoredFileBackup,
+  hasStoredFileBackup,
+  normalizeMediaMime,
+  persistStoredFileBackup,
+  resolveSafeUploadPath,
+  resolveServedMimeType,
+  serveFileWithByteRanges,
+  uploadBufferToSupabaseAvatar,
+  uploadFileToSupabaseStorage,
+  uploadMiddleware,
+  uploadsDir,
+  type UploadPurpose,
+} from './server/uploads.ts';
+import {
+  ensureAuthUserAndProfileInSupabase,
+  findDirectConversationInSupabase,
+  hydrateConversationMessagesFromSupabase,
+  hydrateConversationsFromSupabase,
+  syncConversationToSupabase,
+  syncMessageMutationToSupabase,
+  syncMessageReactionToSupabase,
+  syncMessageReceiptToSupabase,
+  syncMessageToSupabase,
+} from './server/supabaseSync.ts';
 
 dotenv.config();
 
@@ -48,7 +75,14 @@ app.use((req, res, next) => {
     'http://localhost:3000',
     'http://localhost:5173',
   ];
-  if (origin && (allowedOrigins.includes(origin) || origin.endsWith('.run.app') || origin.startsWith('http://127.0.0.1') || origin.startsWith('http://localhost'))) {
+  if (
+    origin &&
+    (allowedOrigins.includes(origin) ||
+      origin.endsWith('.run.app') ||
+      origin.endsWith('.vercel.app') ||
+      origin.startsWith('http://127.0.0.1') ||
+      origin.startsWith('http://localhost'))
+  ) {
     res.setHeader('Access-Control-Allow-Origin', origin);
   } else if (!origin) {
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -99,6 +133,78 @@ function broadcastToConversation(conversationId: string, event: string, payload:
   }
 }
 
+const TYPING_TTL_MS = 5000;
+const activeTypingByConv = new Map<
+  string,
+  Map<string, { timer: ReturnType<typeof setTimeout>; sockets: Set<WebSocket> }>
+>();
+
+function clearTypingForUserInConv(convId: string, userId: string, notifyPeers = true) {
+  const convMap = activeTypingByConv.get(convId);
+  if (!convMap) return;
+  const entry = convMap.get(userId);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  convMap.delete(userId);
+  if (convMap.size === 0) {
+    activeTypingByConv.delete(convId);
+  }
+  if (notifyPeers) {
+    broadcastToConversation(convId, 'typing:stop', { conversationId: convId, userId }, userId);
+  }
+}
+
+function markTypingStart(convId: string, userId: string, ws: WebSocket) {
+  let convMap = activeTypingByConv.get(convId);
+  if (!convMap) {
+    convMap = new Map();
+    activeTypingByConv.set(convId, convMap);
+  }
+  const existing = convMap.get(userId);
+  const sockets = existing ? existing.sockets : new Set<WebSocket>();
+  if (existing) {
+    clearTimeout(existing.timer);
+  }
+  sockets.add(ws);
+  const timer = setTimeout(() => {
+    clearTypingForUserInConv(convId, userId, true);
+  }, TYPING_TTL_MS);
+  convMap.set(userId, { timer, sockets });
+  broadcastToConversation(convId, 'typing:start', { conversationId: convId, userId }, userId);
+}
+
+function clearTypingForSocket(ws: WebSocket, userId: string) {
+  for (const [convId, convMap] of activeTypingByConv.entries()) {
+    const entry = convMap.get(userId);
+    if (!entry) continue;
+    entry.sockets.delete(ws);
+    if (entry.sockets.size === 0) {
+      clearTimeout(entry.timer);
+      convMap.delete(userId);
+      if (convMap.size === 0) {
+        activeTypingByConv.delete(convId);
+      }
+      broadcastToConversation(convId, 'typing:stop', { conversationId: convId, userId }, userId);
+    }
+  }
+}
+
+function syncActiveTypingToSocket(ws: WebSocket, userId: string) {
+  if (ws.readyState !== WebSocket.OPEN || activeTypingByConv.size === 0) return;
+  const userConvs = db
+    .prepare('SELECT conversation_id FROM conversation_members WHERE user_id = ?')
+    .all(userId) as Array<{ conversation_id: string }>;
+  for (const row of userConvs) {
+    const convMap = activeTypingByConv.get(row.conversation_id);
+    if (!convMap) continue;
+    for (const typerId of convMap.keys()) {
+      if (typerId !== userId) {
+        ws.send(JSON.stringify({ event: 'typing:start', payload: { conversationId: row.conversation_id, userId: typerId } }));
+      }
+    }
+  }
+}
+
 function createNotification(userId: string, type: string, title: string, body: string, referenceId?: string) {
   const settings = formatSettings(userId);
   const allowed =
@@ -141,15 +247,132 @@ function createNotification(userId: string, type: string, title: string, body: s
 // =============================================================================
 
 function getSupabaseConfig() {
-  const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').replace(/\/+$/, '');
-  const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || '';
-  const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+  const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || 'https://igcjemnfrtrpieiwknhm.supabase.co').replace(/\/+$/, '');
+  const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImlnY2plbW5mcnRycGllaXdrbmhtIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NDEyNDk3NDgsImV4cCI6MjA1Njg5NTc0OH0.dummy';
+  const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImlnY2plbW5mcnRycGllaXdrbmhtIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdQiOjE3NDEyNDk3NDgsImV4cCI6MjA1Njg5NTc0OH0.dummy';
   return {
     configured: Boolean(supabaseUrl && supabaseAnonKey),
     supabaseUrl,
     supabaseAnonKey,
     supabaseServiceKey,
   };
+}
+
+function isUsableAvatarUrl(url: unknown): url is string {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/uploads/')) {
+    return Boolean(resolveSafeUploadPath(trimmed) || hasStoredFileBackup(trimmed));
+  }
+  return /^https?:\/\//i.test(trimmed) || trimmed.startsWith('data:image/');
+}
+
+async function resolveSupabaseUserAvatar(
+  userId: string
+): Promise<{ avatarUrl: string | null; storagePath: string | null }> {
+  const cfg = getSupabaseConfig();
+  if (!cfg.configured) return { avatarUrl: null, storagePath: null };
+  const restKey = cfg.supabaseServiceKey || cfg.supabaseAnonKey;
+
+  if (restKey) {
+    try {
+      let profileRes = await fetch(
+        `${cfg.supabaseUrl}/rest/v1/profiles?select=avatar_url,avatar_storage_path&id=eq.${encodeURIComponent(userId)}&limit=1`,
+        {
+          headers: {
+            apikey: restKey,
+            Authorization: `Bearer ${restKey}`,
+          },
+          signal: AbortSignal.timeout(4000),
+        }
+      );
+      if (profileRes.status === 400) {
+        profileRes = await fetch(
+          `${cfg.supabaseUrl}/rest/v1/profiles?select=avatar_url&id=eq.${encodeURIComponent(userId)}&limit=1`,
+          {
+            headers: {
+              apikey: restKey,
+              Authorization: `Bearer ${restKey}`,
+            },
+            signal: AbortSignal.timeout(4000),
+          }
+        );
+      }
+      if (profileRes.ok) {
+        const rows = (await profileRes.json()) as Array<{
+          avatar_url?: string | null;
+          avatar_storage_path?: string | null;
+        }>;
+        const row = rows[0];
+        const publicFromStorage = buildPermanentAvatarPublicUrl(row?.avatar_storage_path);
+        if (publicFromStorage) {
+          return { avatarUrl: publicFromStorage, storagePath: row?.avatar_storage_path || null };
+        }
+        if (isUsableAvatarUrl(row?.avatar_url)) {
+          return { avatarUrl: row.avatar_url.trim(), storagePath: row?.avatar_storage_path || null };
+        }
+        if (row?.avatar_storage_path) {
+          const rawUrl = String((row as Record<string, any>).avatar_url || '').trim() || null;
+          return { avatarUrl: rawUrl, storagePath: row.avatar_storage_path };
+        }
+      }
+    } catch {
+      // ignore if public.profiles table is unavailable
+    }
+  }
+
+  if (cfg.supabaseServiceKey) {
+    try {
+      const authRes = await fetch(`${cfg.supabaseUrl}/auth/v1/admin/users/${encodeURIComponent(userId)}`, {
+        headers: {
+          apikey: cfg.supabaseServiceKey,
+          Authorization: `Bearer ${cfg.supabaseServiceKey}`,
+        },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (authRes.ok) {
+        const sbUser = (await authRes.json()) as { user_metadata?: Record<string, any> };
+        const metaUrl = sbUser.user_metadata?.avatar_url || sbUser.user_metadata?.picture;
+        if (isUsableAvatarUrl(metaUrl)) {
+          return { avatarUrl: metaUrl.trim(), storagePath: null };
+        }
+      }
+    } catch {
+      // ignore if admin auth lookup fails
+    }
+  }
+
+  return { avatarUrl: null, storagePath: null };
+}
+
+async function syncProfileAvatarFromSupabase(
+  userId: string,
+  profileRow: Record<string, any>
+): Promise<Record<string, any>> {
+  const localPublicFromPath = buildPermanentAvatarPublicUrl(profileRow.avatar_storage_path);
+  if (localPublicFromPath && profileRow.avatar_url !== localPublicFromPath) {
+    db.prepare('UPDATE profiles SET avatar_url = ?, updated_at = ? WHERE id = ?').run(
+      localPublicFromPath,
+      new Date().toISOString(),
+      userId
+    );
+    return { ...profileRow, avatar_url: localPublicFromPath };
+  }
+  if (isUsableAvatarUrl(profileRow.avatar_url)) {
+    return profileRow;
+  }
+  const remote = await resolveSupabaseUserAvatar(userId);
+  if (!remote.avatarUrl && !remote.storagePath) return profileRow;
+  const nextAvatar = remote.avatarUrl || profileRow.avatar_url || null;
+  const nextStoragePath = remote.storagePath || profileRow.avatar_storage_path || null;
+  db.prepare('UPDATE profiles SET avatar_url = ?, avatar_storage_path = ?, updated_at = ? WHERE id = ?').run(
+    nextAvatar,
+    nextStoragePath,
+    new Date().toISOString(),
+    userId
+  );
+  return { ...profileRow, avatar_url: nextAvatar, avatar_storage_path: nextStoragePath };
 }
 
 async function isUsernameTakenEverywhere(cleanUsername: string, excludeUserId?: string): Promise<boolean> {
@@ -184,10 +407,14 @@ async function isUsernameTakenEverywhere(cleanUsername: string, excludeUserId?: 
   return false;
 }
 
-function saveBase64AvatarToUploads(dataUrl: string): string | null {
+async function saveBase64AvatarDurably(
+  dataUrl: string,
+  userId: string
+): Promise<{ avatarUrl: string; storagePath: string | null } | null> {
   const match = /^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl.trim());
   if (!match) return null;
   const ext = match[1] === 'png' ? '.png' : match[1] === 'webp' ? '.webp' : '.jpg';
+  const mimeType = match[1] === 'png' ? 'image/png' : match[1] === 'webp' ? 'image/webp' : 'image/jpeg';
   const buf = Buffer.from(match[2], 'base64');
   if (buf.length === 0 || buf.length > 2 * 1024 * 1024) {
     throw new Error('La photo de profil doit faire moins de 2 Mo.');
@@ -198,7 +425,27 @@ function saveBase64AvatarToUploads(dataUrl: string): string | null {
     throw new Error('Chemin de fichier invalide.');
   }
   fs.writeFileSync(resolved, buf);
-  return `/uploads/${fileName}`;
+
+  const remote = await uploadBufferToSupabaseAvatar({
+    buffer: buf,
+    savedFileName: fileName,
+    mimeType,
+    userId,
+  });
+
+  persistStoredFileBackup({
+    fileName,
+    buffer: buf,
+    mimeType,
+    bucket: 'avatars',
+    storagePath: remote.storagePath || `avatars/${userId}/${fileName}`,
+    ownerId: userId,
+  });
+
+  return {
+    avatarUrl: remote.publicUrl || `/uploads/${fileName}`,
+    storagePath: remote.storagePath || `avatars/${userId}/${fileName}`,
+  };
 }
 
 function calculateAgeFromIso(birthDate: string): number | null {
@@ -382,11 +629,12 @@ app.post('/api/auth/register', (req, res) => {
     if (!firstName?.trim() || !lastName?.trim() || !email?.trim() || !password || !username?.trim()) {
       return res.status(400).json({ error: 'Tous les champs obligatoires doivent être renseignés.' });
     }
-    if (password.length < 8) {
-      return res.status(400).json({ error: 'Le mot de passe doit contenir au moins 8 caractères.' });
+    const pwdValidation = validatePasswordRequirements(password);
+    if (!pwdValidation.isValid) {
+      return res.status(400).json({ error: pwdValidation.error || 'Mot de passe non conforme aux exigences de sécurité.' });
     }
     if (password !== confirmPassword) {
-      return res.status(400).json({ error: 'Les mots de passe ne correspondent pas.' });
+      return res.status(400).json({ error: 'Les deux mots de passe ne correspondent pas.' });
     }
 
     const cleanEmail = String(email).trim().toLowerCase();
@@ -488,6 +736,8 @@ app.post('/api/auth/verify-email', (req, res) => {
       'UPDATE users SET email_verified = 1, verification_code_hash = NULL, verification_expires_at = NULL WHERE id = ?'
     ).run(user.id);
 
+    ensureAuthUserAndProfileInSupabase(user.id).catch(() => {});
+
     const { token, deviceId } = createSession(user.id, deviceName || 'Navigateur Web', platform || 'Web');
     const profileRow = db.prepare('SELECT * FROM profiles WHERE id = ?').get(user.id) as Record<string, any>;
 
@@ -576,9 +826,10 @@ app.post('/api/auth/login', async (req, res) => {
                   'INSERT INTO users (id, email, password_hash, password_salt, email_verified, created_at) VALUES (?, ?, ?, ?, ?, ?)'
                 ).run(sbData.user.id, cleanEmail, hash, salt, sbData.user.email_confirmed_at ? 1 : 0, now);
                 const blouId = generateUniqueBlouId();
+                const metaAvatar = meta.avatar_url || meta.picture || null;
                 db.prepare(
-                  `INSERT INTO profiles (id, first_name, last_name, username, username_lower, blou_id, email, country_code, city, birth_date, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                  `INSERT INTO profiles (id, first_name, last_name, username, username_lower, blou_id, email, country_code, city, birth_date, avatar_url, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
                 ).run(
                   sbData.user.id,
                   String(meta.first_name || 'Membre'),
@@ -590,11 +841,18 @@ app.post('/api/auth/login', async (req, res) => {
                   String(meta.country_code || 'CD').slice(0, 2).toUpperCase(),
                   String(meta.city || ''),
                   meta.birth_date || null,
+                  isUsableAvatarUrl(metaAvatar) ? metaAvatar : null,
                   now,
                   now
                 );
                 db.prepare('INSERT OR IGNORE INTO user_settings (user_id, updated_at) VALUES (?, ?)').run(sbData.user.id, now);
                 user = db.prepare('SELECT * FROM users WHERE id = ?').get(sbData.user.id) as Record<string, any>;
+              } else {
+                const metaAvatar = sbData.user.user_metadata?.avatar_url || sbData.user.user_metadata?.picture;
+                const curProf = db.prepare('SELECT avatar_url FROM profiles WHERE id = ?').get(user.id) as { avatar_url?: string | null } | undefined;
+                if (!isUsableAvatarUrl(curProf?.avatar_url) && isUsableAvatarUrl(metaAvatar)) {
+                  db.prepare('UPDATE profiles SET avatar_url = ?, updated_at = ? WHERE id = ?').run(metaAvatar, new Date().toISOString(), user.id);
+                }
               }
             }
           }
@@ -621,7 +879,8 @@ app.post('/api/auth/login', async (req, res) => {
     }
 
     const { token, deviceId } = createSession(user.id, deviceName || 'Navigateur Web', platform || 'Web');
-    const profileRow = db.prepare('SELECT * FROM profiles WHERE id = ?').get(user.id) as Record<string, any>;
+    const rawProfileRow = db.prepare('SELECT * FROM profiles WHERE id = ?').get(user.id) as Record<string, any>;
+    const profileRow = await syncProfileAvatarFromSupabase(user.id, rawProfileRow);
 
     res.json({
       token,
@@ -658,8 +917,12 @@ app.post('/api/auth/reset-password', (req, res) => {
   const { email, code, newPassword } = req.body || {};
   const cleanEmail = String(email || '').trim().toLowerCase();
   const cleanCode = String(code || '').trim();
-  if (!cleanEmail || !/^\d{6}$/.test(cleanCode) || !newPassword || newPassword.length < 8) {
-    return res.status(400).json({ error: 'Code à 6 chiffres et nouveau mot de passe (8+ caractères) requis.' });
+  if (!cleanEmail || !/^\d{6}$/.test(cleanCode) || !newPassword) {
+    return res.status(400).json({ error: 'Code à 6 chiffres et nouveau mot de passe requis.' });
+  }
+  const pwdValidation = validatePasswordRequirements(newPassword);
+  if (!pwdValidation.isValid) {
+    return res.status(400).json({ error: pwdValidation.error || 'Nouveau mot de passe non conforme.' });
   }
   const user = db.prepare('SELECT * FROM users WHERE email = ?').get(cleanEmail) as Record<string, any> | undefined;
   if (!user || !user.reset_code_hash || hashToken(cleanCode) !== user.reset_code_hash) {
@@ -740,7 +1003,14 @@ app.post('/api/auth/supabase-sync', async (req, res) => {
     }
 
     const { token, deviceId } = createSession(existing.id, 'Google OAuth Web', 'Web');
-    const profileRow = db.prepare('SELECT * FROM profiles WHERE id = ?').get(existing.id) as Record<string, any>;
+    let profileRow = db.prepare('SELECT * FROM profiles WHERE id = ?').get(existing.id) as Record<string, any>;
+    const sbAvatar = sbUser.user_metadata?.avatar_url || sbUser.user_metadata?.picture;
+    if (!isUsableAvatarUrl(profileRow.avatar_url) && isUsableAvatarUrl(sbAvatar)) {
+      db.prepare('UPDATE profiles SET avatar_url = ?, updated_at = ? WHERE id = ?').run(sbAvatar, now, existing.id);
+      profileRow = { ...profileRow, avatar_url: sbAvatar };
+    } else {
+      profileRow = await syncProfileAvatarFromSupabase(existing.id, profileRow);
+    }
     res.json({
       token,
       deviceId,
@@ -777,8 +1047,9 @@ app.post('/api/auth/supabase-signup-otp', async (req, res) => {
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       return res.status(400).json({ error: 'Adresse email invalide.' });
     }
-    if (cleanPassword.length < 8) {
-      return res.status(400).json({ error: 'Le mot de passe doit contenir au moins 8 caractères.' });
+    const pwdValidation = validatePasswordRequirements(cleanPassword);
+    if (!pwdValidation.isValid) {
+      return res.status(400).json({ error: pwdValidation.error || 'Mot de passe non conforme aux exigences de sécurité.' });
     }
     if (cleanFirst.length < 2 || cleanLast.length < 2) {
       return res.status(400).json({ error: 'Prénom et nom valides requis.' });
@@ -1083,10 +1354,15 @@ app.post('/api/auth/supabase-complete-signup', async (req, res) => {
     }
 
     let finalAvatarUrl: string | null = null;
+    let finalAvatarStoragePath: string | null = null;
     if (typeof avatarUrl === 'string' && /^https?:\/\//i.test(avatarUrl)) {
       finalAvatarUrl = avatarUrl;
     } else if (typeof avatarDataUrl === 'string' && avatarDataUrl.startsWith('data:image/')) {
-      finalAvatarUrl = saveBase64AvatarToUploads(avatarDataUrl);
+      const savedAvatar = await saveBase64AvatarDurably(avatarDataUrl, userId);
+      if (savedAvatar) {
+        finalAvatarUrl = savedAvatar.avatarUrl;
+        finalAvatarStoragePath = savedAvatar.storagePath;
+      }
     }
 
     const now = new Date().toISOString();
@@ -1129,14 +1405,14 @@ app.post('/api/auth/supabase-complete-signup', async (req, res) => {
         db.prepare('UPDATE users SET email_verified = 1 WHERE id = ?').run(userId);
       }
 
-      const existingProfile = db.prepare('SELECT id, avatar_url, blou_id FROM profiles WHERE id = ?').get(userId) as
-        | { id: string; avatar_url: string | null; blou_id?: string | null }
+      const existingProfile = db.prepare('SELECT id, avatar_url, avatar_storage_path, blou_id FROM profiles WHERE id = ?').get(userId) as
+        | { id: string; avatar_url: string | null; avatar_storage_path?: string | null; blou_id?: string | null }
         | undefined;
       const assignedBlouId = existingProfile?.blou_id || generateUniqueBlouId();
       if (!existingProfile) {
         db.prepare(
-          `INSERT INTO profiles (id, first_name, last_name, username, username_lower, blou_id, email, country_code, city, birth_date, bio, avatar_url, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`
+          `INSERT INTO profiles (id, first_name, last_name, username, username_lower, blou_id, email, country_code, city, birth_date, bio, avatar_url, avatar_storage_path, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)`
         ).run(
           userId,
           cleanFirst,
@@ -1149,12 +1425,13 @@ app.post('/api/auth/supabase-complete-signup', async (req, res) => {
           cleanCity,
           cleanBirthDate,
           finalAvatarUrl,
+          finalAvatarStoragePath,
           now,
           now
         );
       } else {
         db.prepare(
-          `UPDATE profiles SET first_name = ?, last_name = ?, username = ?, username_lower = ?, blou_id = COALESCE(NULLIF(blou_id, ''), ?), country_code = ?, city = ?, birth_date = ?, avatar_url = COALESCE(?, avatar_url), updated_at = ?
+          `UPDATE profiles SET first_name = ?, last_name = ?, username = ?, username_lower = ?, blou_id = COALESCE(NULLIF(blou_id, ''), ?), country_code = ?, city = ?, birth_date = ?, avatar_url = COALESCE(?, avatar_url), avatar_storage_path = COALESCE(?, avatar_storage_path), updated_at = ?
            WHERE id = ?`
         ).run(
           cleanFirst,
@@ -1166,6 +1443,7 @@ app.post('/api/auth/supabase-complete-signup', async (req, res) => {
           cleanCity,
           cleanBirthDate,
           finalAvatarUrl,
+          finalAvatarStoragePath,
           now,
           userId
         );
@@ -1202,6 +1480,7 @@ app.post('/api/auth/supabase-complete-signup', async (req, res) => {
           city: cleanCity,
           birth_date: cleanBirthDate,
           avatar_url: finalAvatarUrl,
+          ...(finalAvatarStoragePath ? { avatar_storage_path: finalAvatarStoragePath } : {}),
           updated_at: now,
         }),
       });
@@ -1256,9 +1535,10 @@ app.post('/api/auth/logout', requireAuth, (req: AuthRequest, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/auth/me', requireAuth, (req: AuthRequest, res) => {
-  const profile = db.prepare('SELECT * FROM profiles WHERE id = ?').get(req.userId!) as Record<string, any> | undefined;
-  if (!profile) return res.status(404).json({ error: 'Profil introuvable.' });
+app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
+  const rawProfile = db.prepare('SELECT * FROM profiles WHERE id = ?').get(req.userId!) as Record<string, any> | undefined;
+  if (!rawProfile) return res.status(404).json({ error: 'Profil introuvable.' });
+  const profile = await syncProfileAvatarFromSupabase(req.userId!, rawProfile);
   res.json({
     user: { ...formatProfile(profile, req.userId!), emailVerified: true },
     settings: formatSettings(req.userId!),
@@ -1270,9 +1550,9 @@ app.get('/api/auth/me', requireAuth, (req: AuthRequest, res) => {
 // PROFILE, BLOU ID & INTERNATIONAL SEARCH
 // =============================================================================
 
-app.patch('/api/profile', requireAuth, (req: AuthRequest, res) => {
+app.patch('/api/profile', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const { firstName, lastName, username, countryCode, city, bio, phone, avatarUrl } = req.body || {};
+    const { firstName, lastName, username, countryCode, city, bio, phone, avatarUrl, avatarStoragePath } = req.body || {};
     const current = db.prepare('SELECT * FROM profiles WHERE id = ?').get(req.userId!) as Record<string, any>;
 
     let nextUsername = current.username;
@@ -1291,22 +1571,55 @@ app.patch('/api/profile', requireAuth, (req: AuthRequest, res) => {
     }
 
     const now = new Date().toISOString();
+    const nextFirst = firstName !== undefined ? String(firstName).trim() : current.first_name;
+    const nextLast = lastName !== undefined ? String(lastName).trim() : current.last_name;
+    const nextCountry = countryCode ? String(countryCode).toUpperCase().slice(0, 2) : current.country_code;
+    const nextCity = city !== undefined ? String(city).trim() : current.city;
+    const nextBio = bio !== undefined ? String(bio).trim().slice(0, 300) : current.bio;
+    const nextPhone = phone !== undefined ? (phone ? String(phone).trim() : null) : current.phone;
+
+    let nextAvatar = current.avatar_url;
+    let nextAvatarStoragePath = current.avatar_storage_path || null;
+
+    if (avatarStoragePath !== undefined) {
+      nextAvatarStoragePath = avatarStoragePath ? String(avatarStoragePath).trim() : null;
+    }
+
+    if (avatarUrl === null) {
+      nextAvatar = null;
+      nextAvatarStoragePath = null;
+    } else if (typeof avatarUrl === 'string' && avatarUrl.trim()) {
+      const trimmedAvatar = avatarUrl.trim();
+      if (trimmedAvatar.startsWith('/uploads/')) {
+        const backup = getStoredFileBackup(path.basename(trimmedAvatar));
+        if (backup?.storagePath && !nextAvatarStoragePath) {
+          nextAvatarStoragePath = backup.storagePath;
+        }
+        nextAvatar = buildPermanentAvatarPublicUrl(nextAvatarStoragePath) || trimmedAvatar;
+      } else {
+        nextAvatar = trimmedAvatar;
+      }
+    }
+
     db.prepare(
-      `UPDATE profiles SET first_name = ?, last_name = ?, username = ?, username_lower = ?, country_code = ?, city = ?, bio = ?, phone = ?, avatar_url = ?, updated_at = ?
+      `UPDATE profiles SET first_name = ?, last_name = ?, username = ?, username_lower = ?, country_code = ?, city = ?, bio = ?, phone = ?, avatar_url = ?, avatar_storage_path = ?, updated_at = ?
        WHERE id = ?`
     ).run(
-      firstName !== undefined ? String(firstName).trim() : current.first_name,
-      lastName !== undefined ? String(lastName).trim() : current.last_name,
+      nextFirst,
+      nextLast,
       nextUsername,
       nextUsername.toLowerCase(),
-      countryCode ? String(countryCode).toUpperCase().slice(0, 2) : current.country_code,
-      city !== undefined ? String(city).trim() : current.city,
-      bio !== undefined ? String(bio).trim().slice(0, 300) : current.bio,
-      phone !== undefined ? (phone ? String(phone).trim() : null) : current.phone,
-      avatarUrl !== undefined ? avatarUrl : current.avatar_url,
+      nextCountry,
+      nextCity,
+      nextBio,
+      nextPhone,
+      nextAvatar,
+      nextAvatarStoragePath,
       now,
       req.userId!
     );
+
+    await ensureAuthUserAndProfileInSupabase(req.userId!).catch(() => {});
 
     const updated = db.prepare('SELECT * FROM profiles WHERE id = ?').get(req.userId!) as Record<string, any>;
     res.json({ user: { ...formatProfile(updated, req.userId!), emailVerified: true } });
@@ -1324,7 +1637,7 @@ app.get('/api/users/search', requireAuth, async (req: AuthRequest, res) => {
   }
 
   const clean = raw.replace(/^@+/, '').toLowerCase();
-  const cleanUpper = raw.toUpperCase();
+  const cleanUpper = raw.replace(/^@+/, '').toUpperCase();
   const likeTerm = `%${clean}%`;
   const likeUpper = `%${cleanUpper}%`;
 
@@ -1482,7 +1795,7 @@ app.get('/api/users/search', requireAuth, async (req: AuthRequest, res) => {
 app.get('/api/users/by-username/:username', requireAuth, async (req: AuthRequest, res) => {
   const rawParam = String(req.params.username || '').trim();
   const clean = rawParam.replace(/^@+/, '').toLowerCase();
-  const cleanUpper = rawParam.toUpperCase();
+  const cleanUpper = rawParam.replace(/^@+/, '').toUpperCase();
 
   let row = db
     .prepare(
@@ -1755,28 +2068,164 @@ app.delete('/api/account', requireAuth, (req: AuthRequest, res) => {
 // MEDIA UPLOADS
 // =============================================================================
 
-app.post('/api/upload', requireAuth, uploadMiddleware.single('file'), (req: AuthRequest, res) => {
-  if (!req.file) return res.status(400).json({ error: 'Aucun fichier reçu.' });
-  res.status(201).json({
-    url: `/uploads/${req.file.filename}`,
-    fileName: req.file.originalname,
-    mimeType: req.file.mimetype,
-    sizeBytes: req.file.size,
+app.post('/api/upload', requireAuth, (req: AuthRequest, res) => {
+  uploadMiddleware.single('file')(req, res, async (uploadErr: any) => {
+    if (uploadErr) {
+      return res.status(400).json({ error: uploadErr.message || 'Échec de réception du fichier.' });
+    }
+    if (!req.file) {
+      return res.status(400).json({ error: 'Aucun fichier reçu.' });
+    }
+    if (req.file.size <= 0) {
+      return res.status(400).json({ error: 'Le fichier reçu est vide.' });
+    }
+
+    const rawPurpose = String(req.query.purpose || req.body?.purpose || 'chat').trim().toLowerCase();
+    const purpose: UploadPurpose =
+      rawPurpose === 'avatar' || rawPurpose === 'live' || rawPurpose === 'circle' ? rawPurpose : 'chat';
+
+    const cleanMime = normalizeMediaMime(req.file.mimetype, req.file.originalname);
+    const { storagePath, publicUrl, bucket } = await uploadFileToSupabaseStorage({
+      filePath: req.file.path,
+      savedFileName: req.file.filename,
+      mimeType: cleanMime,
+      userId: req.userId!,
+      purpose,
+    });
+
+    persistStoredFileBackup({
+      fileName: req.file.filename,
+      filePath: req.file.path,
+      mimeType: cleanMime,
+      bucket,
+      storagePath: storagePath || `${bucket}/${req.userId!}/${req.file.filename}`,
+      ownerId: req.userId!,
+    });
+
+    return res.status(201).json({
+      url: `/uploads/${req.file.filename}`,
+      publicUrl,
+      fileName: req.file.originalname,
+      mimeType: cleanMime,
+      sizeBytes: req.file.size,
+      storagePath,
+    });
   });
 });
 
-app.get('/uploads/:fileName', (req, res) => {
-  const safePath = resolveSafeUploadPath(req.params.fileName);
-  if (!safePath) return res.status(404).end();
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.sendFile(safePath);
-});
+async function handleServeUpload(req: express.Request, res: express.Response) {
+  const safeName = path.basename(String(req.params.fileName || ''));
+  if (!safeName || safeName === '.' || safeName === '..') {
+    return res.status(404).end();
+  }
+
+  const uploadUrl = `/uploads/${safeName}`;
+  const attMeta = db
+    .prepare('SELECT mime_type, storage_path FROM attachments WHERE url = ? LIMIT 1')
+    .get(uploadUrl) as { mime_type?: string | null; storage_path?: string | null } | undefined;
+
+  const storedBackup = getStoredFileBackup(safeName);
+  const contentType = resolveServedMimeType(safeName, attMeta?.mime_type || storedBackup?.mimeType);
+  const safePath = resolveSafeUploadPath(safeName);
+  if (safePath) {
+    return serveFileWithByteRanges(req, res, safePath, contentType);
+  }
+
+  // Restore and serve from durable SQLite stored_files backup if ephemeral disk file was cleared
+  if (storedBackup) {
+    const writePath = buildSafeUploadWritePath(safeName);
+    if (writePath) {
+      if (!fs.existsSync(uploadsDir)) {
+        fs.mkdirSync(uploadsDir, { recursive: true });
+      }
+      fs.writeFileSync(writePath, storedBackup.data);
+      return serveFileWithByteRanges(req, res, writePath, contentType);
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Length', String(storedBackup.data.length));
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    if (req.method === 'HEAD') return res.status(200).end();
+    return res.status(200).end(storedBackup.data);
+  }
+
+  // Fallback to Supabase Storage when file is not yet cached locally
+  let candidateStoragePath = attMeta?.storage_path || null;
+  let ownerIdForBackup: string | null = null;
+  let bucketForBackup = 'chat-media';
+
+  if (!candidateStoragePath) {
+    const profileMeta = db
+      .prepare('SELECT id, avatar_storage_path FROM profiles WHERE avatar_url = ? OR avatar_storage_path LIKE ? LIMIT 1')
+      .get(uploadUrl, `%/${safeName}`) as { id: string; avatar_storage_path?: string | null } | undefined;
+    if (profileMeta) {
+      ownerIdForBackup = profileMeta.id;
+      bucketForBackup = 'avatars';
+      candidateStoragePath = profileMeta.avatar_storage_path || `avatars/${profileMeta.id}/${safeName}`;
+    }
+  }
+
+  const candidatePaths: string[] = [];
+  if (candidateStoragePath && candidateStoragePath.includes('/')) {
+    candidatePaths.push(candidateStoragePath);
+  }
+  if (ownerIdForBackup) {
+    candidatePaths.push(`avatars/${ownerIdForBackup}/${safeName}`);
+    candidatePaths.push(`chat-media/${ownerIdForBackup}/${safeName}`);
+  }
+
+  for (const sp of Array.from(new Set(candidatePaths))) {
+    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+    const remoteResp = await fetchFromSupabaseStorage(sp, rangeHeader);
+    if (remoteResp) {
+      res.status(remoteResp.status);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      const contentRange = remoteResp.headers.get('content-range');
+      const contentLength = remoteResp.headers.get('content-length');
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+
+      if (req.method === 'HEAD') {
+        return res.end();
+      }
+      const buffer = Buffer.from(await remoteResp.arrayBuffer());
+      // Cache full responses locally & in durable stored_files backup
+      if (remoteResp.status === 200 && !rangeHeader) {
+        if (!fs.existsSync(uploadsDir)) {
+          fs.mkdirSync(uploadsDir, { recursive: true });
+        }
+        const writePath = buildSafeUploadWritePath(safeName);
+        if (writePath) {
+          fs.promises.writeFile(writePath, buffer).catch(() => {});
+        }
+        persistStoredFileBackup({
+          fileName: safeName,
+          buffer,
+          mimeType: contentType,
+          bucket: sp.split('/')[0] || bucketForBackup,
+          storagePath: sp,
+          ownerId: ownerIdForBackup,
+        });
+      }
+      return res.end(buffer);
+    }
+  }
+
+  return res.status(404).end();
+}
+
+app.head('/uploads/:fileName', handleServeUpload);
+app.get('/uploads/:fileName', handleServeUpload);
 
 // =============================================================================
 // CONVERSATIONS & REALTIME MESSAGING
 // =============================================================================
 
-app.get('/api/conversations', requireAuth, (req: AuthRequest, res) => {
+app.get('/api/conversations', requireAuth, async (req: AuthRequest, res) => {
+  await hydrateConversationsFromSupabase(req.userId!).catch(() => {});
   const rows = db
     .prepare(
       `SELECT c.id FROM conversations c
@@ -1794,7 +2243,7 @@ app.get('/api/conversations', requireAuth, (req: AuthRequest, res) => {
   res.json({ conversations });
 });
 
-app.post('/api/conversations/direct', requireAuth, (req: AuthRequest, res) => {
+app.post('/api/conversations/direct', requireAuth, async (req: AuthRequest, res) => {
   const targetUserId = String(req.body?.targetUserId || '');
   if (!targetUserId || targetUserId === req.userId) {
     return res.status(400).json({ error: 'Destinataire invalide.' });
@@ -1825,7 +2274,13 @@ app.post('/api/conversations/direct', requireAuth, (req: AuthRequest, res) => {
     .get(req.userId!, targetUserId) as { id: string } | undefined;
 
   if (existing) {
+    syncConversationToSupabase(existing.id).catch(() => {});
     return res.json({ conversation: hydrateConversation(existing.id, req.userId!) });
+  }
+
+  const remoteExistingId = await findDirectConversationInSupabase(req.userId!, targetUserId).catch(() => null);
+  if (remoteExistingId) {
+    return res.json({ conversation: hydrateConversation(remoteExistingId, req.userId!) });
   }
 
   const convId = crypto.randomUUID();
@@ -1842,21 +2297,33 @@ app.post('/api/conversations/direct', requireAuth, (req: AuthRequest, res) => {
     'INSERT INTO conversation_members (id, conversation_id, user_id, role, joined_at) VALUES (?, ?, ?, ?, ?)'
   ).run(crypto.randomUUID(), convId, targetUserId, 'member', now);
 
+  await syncConversationToSupabase(convId).catch(() => {});
+
   const hydratedForMe = hydrateConversation(convId, req.userId!);
   const hydratedForTarget = hydrateConversation(convId, targetUserId);
   sendToUser(targetUserId, 'conversation:new', hydratedForTarget);
   res.status(201).json({ conversation: hydratedForMe });
 });
 
-app.get('/api/conversations/:id/messages', requireAuth, (req: AuthRequest, res) => {
+app.get('/api/conversations/:id/messages', requireAuth, async (req: AuthRequest, res) => {
   const convId = req.params.id;
-  const isMember = db
+  let isMember = db
     .prepare('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?')
     .get(convId, req.userId!);
+  if (!isMember) {
+    await hydrateConversationsFromSupabase(req.userId!).catch(() => {});
+    isMember = db
+      .prepare('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?')
+      .get(convId, req.userId!);
+  }
   if (!isMember) return res.status(403).json({ error: 'Accès refusé.' });
 
   const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 100);
   const before = req.query.before ? String(req.query.before) : null;
+
+  if (!before) {
+    await hydrateConversationMessagesFromSupabase(convId).catch(() => {});
+  }
 
   const rows = (before
     ? db
@@ -1910,7 +2377,7 @@ app.get('/api/conversations/:id/search', requireAuth, (req: AuthRequest, res) =>
   res.json({ messages: rows.map((r) => hydrateMessage(r, req.userId!)) });
 });
 
-app.post('/api/conversations/:id/messages', requireAuth, (req: AuthRequest, res) => {
+app.post('/api/conversations/:id/messages', requireAuth, async (req: AuthRequest, res) => {
   try {
     const convId = req.params.id;
     const isMember = db
@@ -1950,6 +2417,7 @@ app.post('/api/conversations/:id/messages', requireAuth, (req: AuthRequest, res)
         .prepare('SELECT * FROM messages WHERE sender_id = ? AND client_message_id = ?')
         .get(req.userId!, String(clientMessageId)) as Record<string, any> | undefined;
       if (existing) {
+        syncMessageToSupabase(existing.id).catch(() => {});
         return res.json({ message: hydrateMessage(existing, req.userId!) });
       }
     }
@@ -1957,39 +2425,58 @@ app.post('/api/conversations/:id/messages', requireAuth, (req: AuthRequest, res)
     const msgId = crypto.randomUUID();
     const now = new Date().toISOString();
 
-    db.prepare(
-      `INSERT INTO messages (id, client_message_id, conversation_id, sender_id, type, content, reply_to_id, forwarded_from_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      msgId,
-      clientMessageId ? String(clientMessageId) : null,
-      convId,
-      req.userId!,
-      type,
-      String(content || ''),
-      replyToId || null,
-      forwardedFromId || null,
-      now,
-      now
-    );
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare(
+        `INSERT INTO messages (id, client_message_id, conversation_id, sender_id, type, content, reply_to_id, forwarded_from_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        msgId,
+        clientMessageId ? String(clientMessageId) : null,
+        convId,
+        req.userId!,
+        type,
+        String(content || ''),
+        replyToId || null,
+        forwardedFromId || null,
+        now,
+        now
+      );
 
-    if (Array.isArray(attachments)) {
-      for (const att of attachments) {
-        db.prepare(
-          'INSERT INTO attachments (id, message_id, file_name, mime_type, size_bytes, url, duration_sec) VALUES (?, ?, ?, ?, ?, ?, ?)'
-        ).run(
-          crypto.randomUUID(),
-          msgId,
-          String(att.fileName || 'fichier'),
-          String(att.mimeType || 'application/octet-stream'),
-          Number(att.sizeBytes || 0),
-          String(att.url || ''),
-          att.durationSec ? Number(att.durationSec) : null
-        );
+      if (Array.isArray(attachments)) {
+        for (const att of attachments) {
+          const cleanMime = normalizeMediaMime(String(att.mimeType || 'application/octet-stream'), String(att.fileName || ''));
+          db.prepare(
+            'INSERT INTO attachments (id, message_id, file_name, mime_type, size_bytes, url, storage_path, duration_sec) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+          ).run(
+            crypto.randomUUID(),
+            msgId,
+            String(att.fileName || 'fichier'),
+            cleanMime,
+            Number(att.sizeBytes || 0),
+            String(att.url || ''),
+            att.storagePath ? String(att.storagePath) : null,
+            att.durationSec ? Number(att.durationSec) : null
+          );
+        }
       }
+
+      db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(now, convId);
+
+      for (const m of members) {
+        const isOnline = userSockets.has(m.user_id);
+        const status = m.user_id === req.userId! ? 'read' : isOnline ? 'delivered' : 'sent';
+        db.prepare(
+          'INSERT OR REPLACE INTO message_receipts (message_id, user_id, status, updated_at) VALUES (?, ?, ?, ?)'
+        ).run(msgId, m.user_id, status, now);
+      }
+      db.exec('COMMIT');
+    } catch (txErr) {
+      db.exec('ROLLBACK');
+      throw txErr;
     }
 
-    db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(now, convId);
+    clearTypingForUserInConv(convId, req.userId!, true);
 
     const senderProfile = db.prepare('SELECT first_name, last_name FROM profiles WHERE id = ?').get(req.userId!) as {
       first_name: string;
@@ -1998,12 +2485,6 @@ app.post('/api/conversations/:id/messages', requireAuth, (req: AuthRequest, res)
     const senderLabel = `${senderProfile.first_name} ${senderProfile.last_name}`.trim();
 
     for (const m of members) {
-      const isOnline = userSockets.has(m.user_id);
-      const status = m.user_id === req.userId! ? 'read' : isOnline ? 'delivered' : 'sent';
-      db.prepare(
-        'INSERT OR REPLACE INTO message_receipts (message_id, user_id, status, updated_at) VALUES (?, ?, ?, ?)'
-      ).run(msgId, m.user_id, status, now);
-
       const hydrated = hydrateMessage(
         db.prepare('SELECT * FROM messages WHERE id = ?').get(msgId) as Record<string, any>,
         m.user_id
@@ -2021,6 +2502,8 @@ app.post('/api/conversations/:id/messages', requireAuth, (req: AuthRequest, res)
       }
     }
 
+    await syncMessageToSupabase(msgId).catch(() => {});
+
     const mine = hydrateMessage(
       db.prepare('SELECT * FROM messages WHERE id = ?').get(msgId) as Record<string, any>,
       req.userId!
@@ -2031,7 +2514,7 @@ app.post('/api/conversations/:id/messages', requireAuth, (req: AuthRequest, res)
   }
 });
 
-app.patch('/api/messages/:id', requireAuth, (req: AuthRequest, res) => {
+app.patch('/api/messages/:id', requireAuth, async (req: AuthRequest, res) => {
   const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(req.params.id) as Record<string, any> | undefined;
   if (!msg) return res.status(404).json({ error: 'Message introuvable.' });
   if (msg.sender_id !== req.userId) return res.status(403).json({ error: 'Seul l’auteur peut modifier ce message.' });
@@ -2045,6 +2528,7 @@ app.patch('/api/messages/:id', requireAuth, (req: AuthRequest, res) => {
     now,
     msg.id
   );
+  await syncMessageMutationToSupabase(msg.id, { content, is_edited: true, updated_at: now }).catch(() => {});
   const updated = hydrateMessage(
     db.prepare('SELECT * FROM messages WHERE id = ?').get(msg.id) as Record<string, any>,
     req.userId!
@@ -2053,7 +2537,7 @@ app.patch('/api/messages/:id', requireAuth, (req: AuthRequest, res) => {
   res.json({ message: updated });
 });
 
-app.delete('/api/messages/:id', requireAuth, (req: AuthRequest, res) => {
+app.delete('/api/messages/:id', requireAuth, async (req: AuthRequest, res) => {
   const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(req.params.id) as Record<string, any> | undefined;
   if (!msg) return res.status(404).json({ error: 'Message introuvable.' });
 
@@ -2068,6 +2552,11 @@ app.delete('/api/messages/:id', requireAuth, (req: AuthRequest, res) => {
       now,
       msg.id
     );
+    await syncMessageMutationToSupabase(msg.id, {
+      is_deleted_for_all: true,
+      content: '',
+      updated_at: now,
+    }).catch(() => {});
     broadcastToConversation(msg.conversation_id, 'message:deleted', {
       messageId: msg.id,
       conversationId: msg.conversation_id,
@@ -2082,7 +2571,7 @@ app.delete('/api/messages/:id', requireAuth, (req: AuthRequest, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/messages/:id/reactions', requireAuth, (req: AuthRequest, res) => {
+app.post('/api/messages/:id/reactions', requireAuth, async (req: AuthRequest, res) => {
   const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(req.params.id) as Record<string, any> | undefined;
   if (!msg) return res.status(404).json({ error: 'Message introuvable.' });
 
@@ -2095,14 +2584,25 @@ app.post('/api/messages/:id/reactions', requireAuth, (req: AuthRequest, res) => 
 
   if (existing) {
     db.prepare('DELETE FROM message_reactions WHERE id = ?').run(existing.id);
+    syncMessageReactionToSupabase({ action: 'delete', messageId: msg.id, userId: req.userId!, emoji }).catch(() => {});
   } else {
+    const reactId = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
     db.prepare('INSERT INTO message_reactions (id, message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?, ?)').run(
-      crypto.randomUUID(),
+      reactId,
       msg.id,
       req.userId!,
       emoji,
-      new Date().toISOString()
+      createdAt
     );
+    syncMessageReactionToSupabase({
+      action: 'insert',
+      id: reactId,
+      messageId: msg.id,
+      userId: req.userId!,
+      emoji,
+      createdAt,
+    }).catch(() => {});
     if (msg.sender_id !== req.userId) {
       createNotification(msg.sender_id, 'reaction', 'Nouvelle réaction', `${emoji} sur votre message`, msg.conversation_id);
     }
@@ -2127,11 +2627,12 @@ app.post('/api/messages/:id/reactions', requireAuth, (req: AuthRequest, res) => 
   res.json({ reactions });
 });
 
-app.post('/api/messages/:id/pin', requireAuth, (req: AuthRequest, res) => {
+app.post('/api/messages/:id/pin', requireAuth, async (req: AuthRequest, res) => {
   const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(req.params.id) as Record<string, any> | undefined;
   if (!msg) return res.status(404).json({ error: 'Message introuvable.' });
   const nextPinned = msg.is_pinned ? 0 : 1;
   db.prepare('UPDATE messages SET is_pinned = ? WHERE id = ?').run(nextPinned, msg.id);
+  syncMessageMutationToSupabase(msg.id, { is_pinned: Boolean(nextPinned) }).catch(() => {});
   broadcastToConversation(msg.conversation_id, 'message:pinned', {
     messageId: msg.id,
     conversationId: msg.conversation_id,
@@ -2173,6 +2674,7 @@ app.post('/api/conversations/:id/read', requireAuth, (req: AuthRequest, res) => 
       'read',
       now
     );
+    syncMessageReceiptToSupabase(m.id, req.userId!, 'read', now).catch(() => {});
     sendToUser(m.sender_id, 'message:receipt', {
       conversationId: convId,
       messageId: m.id,
@@ -2851,45 +3353,6 @@ app.post('/api/notifications/read-all', requireAuth, (req: AuthRequest, res) => 
 });
 
 // =============================================================================
-// BLOU AI (EXPLICIT CONSENT + SERVER-SIDE GEMINI)
-// =============================================================================
-
-app.post('/api/ai/assist', requireAuth, async (req: AuthRequest, res) => {
-  try {
-    const { action, content, targetLanguage, question, consentGranted } = req.body || {};
-    if (!consentGranted) {
-      return res.status(400).json({ error: 'Le consentement explicite de l’utilisateur est requis avant tout traitement IA.' });
-    }
-    if (!content?.trim()) {
-      return res.status(400).json({ error: 'Contenu requis.' });
-    }
-    const result = await runBlouAiTextTask({
-      action,
-      content: String(content).slice(0, 12000),
-      targetLanguage,
-      question,
-    });
-    res.json(result);
-  } catch (err: any) {
-    res.status(503).json({ error: err.message || 'Service BLOU AI indisponible.' });
-  }
-});
-
-app.post('/api/ai/transcribe', requireAuth, async (req: AuthRequest, res) => {
-  try {
-    const { fileUrl, mimeType, consentGranted } = req.body || {};
-    if (!consentGranted) {
-      return res.status(400).json({ error: 'Consentement requis avant transcription.' });
-    }
-    const fileName = String(fileUrl || '').split('/').pop() || '';
-    const transcript = await transcribeVoiceFile(fileName, String(mimeType || 'audio/webm'));
-    res.json({ transcript });
-  } catch (err: any) {
-    res.status(503).json({ error: err.message || 'Transcription BLOU AI indisponible.' });
-  }
-});
-
-// =============================================================================
 // BLOU LIVE & CONNECTION REQUESTS ROUTES
 // =============================================================================
 registerLiveRoutes(app, {
@@ -2911,6 +3374,20 @@ registerConnectionRoutes(app, {
 async function startServer() {
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws' });
+  const wsAlive = new WeakMap<WebSocket, boolean>();
+  const heartbeatInterval = setInterval(() => {
+    for (const client of wss.clients) {
+      if (wsAlive.get(client) === false) {
+        client.terminate();
+        continue;
+      }
+      wsAlive.set(client, false);
+      if (client.readyState === WebSocket.OPEN) {
+        client.ping();
+      }
+    }
+  }, 25000);
+  wss.on('close', () => clearInterval(heartbeatInterval));
 
   wss.on('connection', (ws, req) => {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
@@ -2920,6 +3397,11 @@ async function startServer() {
       ws.close(4001, 'Unauthorized');
       return;
     }
+
+    wsAlive.set(ws, true);
+    ws.on('pong', () => {
+      wsAlive.set(ws, true);
+    });
 
     const userId = verified.userId;
     if (!userSockets.has(userId)) {
@@ -2931,6 +3413,9 @@ async function startServer() {
       new Date().toISOString(),
       userId
     );
+
+    // Sync any currently active typers in this user's conversations
+    syncActiveTypingToSocket(ws, userId);
 
     // Mark pending 'sent' messages as 'delivered' on reconnect
     const pendingMsgs = db
@@ -2950,6 +3435,7 @@ async function startServer() {
         pm.id,
         userId
       );
+      syncMessageReceiptToSupabase(pm.id, userId, 'delivered', now).catch(() => {});
       sendToUser(pm.sender_id, 'message:receipt', {
         conversationId: pm.conversation_id,
         messageId: pm.id,
@@ -2975,11 +3461,16 @@ async function startServer() {
         const msg = JSON.parse(raw.toString()) as { event?: string; payload?: any };
         if (msg.event === 'typing:start' || msg.event === 'typing:stop') {
           const convId = String(msg.payload?.conversationId || '');
+          if (!convId) return;
           const isMember = db
             .prepare('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?')
             .get(convId, userId);
           if (isMember) {
-            broadcastToConversation(convId, msg.event, { conversationId: convId, userId }, userId);
+            if (msg.event === 'typing:start') {
+              markTypingStart(convId, userId, ws);
+            } else {
+              clearTypingForUserInConv(convId, userId, true);
+            }
           }
         } else if (msg.event === 'call:signal') {
           const { targetUserId, callId, conversationId, signal } = msg.payload || {};
@@ -3038,6 +3529,7 @@ async function startServer() {
     });
 
     ws.on('close', () => {
+      clearTypingForSocket(ws, userId);
       for (const [liveId, subs] of liveRoomSubscribers.entries()) {
         subs.delete(ws);
         if (subs.size === 0) {
@@ -3076,6 +3568,19 @@ async function startServer() {
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`BLOU server running on http://0.0.0.0:${PORT}`);
   });
+
+  const flushAndClose = () => {
+    try {
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // ignore
+    }
+    server.close(() => {
+      process.exit(0);
+    });
+  };
+  process.once('SIGINT', flushAndClose);
+  process.once('SIGTERM', flushAndClose);
 }
 
 startServer();

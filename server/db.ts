@@ -12,6 +12,8 @@ const dbPath = path.join(dataDir, 'blou.db');
 export const db = new DatabaseSync(dbPath);
 
 db.exec('PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA synchronous = NORMAL;');
+db.exec('PRAGMA busy_timeout = 5000;');
 db.exec('PRAGMA foreign_keys = ON;');
 
 db.exec(`
@@ -146,6 +148,7 @@ CREATE TABLE IF NOT EXISTS attachments (
   mime_type TEXT NOT NULL,
   size_bytes INTEGER NOT NULL,
   url TEXT NOT NULL,
+  storage_path TEXT,
   duration_sec INTEGER
 );
 
@@ -459,6 +462,46 @@ CREATE TABLE IF NOT EXISTS live_recordings (
 );
 CREATE INDEX IF NOT EXISTS idx_live_recordings_live ON live_recordings(live_id);
 
+CREATE TABLE IF NOT EXISTS live_stories (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+  media_url TEXT,
+  media_type TEXT NOT NULL DEFAULT 'image' CHECK(media_type IN ('image', 'video', 'text')),
+  caption TEXT NOT NULL DEFAULT '',
+  bg_style TEXT NOT NULL DEFAULT 'noir',
+  likes_count INTEGER NOT NULL DEFAULT 0,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_live_stories_expires ON live_stories(expires_at DESC, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_live_stories_user ON live_stories(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS live_story_views (
+  story_id TEXT NOT NULL REFERENCES live_stories(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+  viewed_at TEXT NOT NULL,
+  PRIMARY KEY(story_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS live_story_likes (
+  story_id TEXT NOT NULL REFERENCES live_stories(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(story_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS live_cheers (
+  id TEXT PRIMARY KEY,
+  live_id TEXT NOT NULL REFERENCES live_sessions(id) ON DELETE CASCADE,
+  sender_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+  recipient_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+  points INTEGER NOT NULL DEFAULT 10,
+  label TEXT NOT NULL DEFAULT '★',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_live_cheers_live ON live_cheers(live_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_live_cheers_recipient ON live_cheers(recipient_id);
+
 CREATE TABLE IF NOT EXISTS connection_requests (
   id TEXT PRIMARY KEY,
   sender_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
@@ -472,6 +515,18 @@ CREATE TABLE IF NOT EXISTS connection_requests (
 CREATE INDEX IF NOT EXISTS idx_conn_req_recipient ON connection_requests(recipient_id, status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_conn_req_sender ON connection_requests(sender_id, status, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_conn_req_unique_pending ON connection_requests(sender_id, recipient_id) WHERE status = 'pending';
+
+CREATE TABLE IF NOT EXISTS stored_files (
+  file_name TEXT PRIMARY KEY,
+  mime_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  bucket TEXT NOT NULL DEFAULT 'chat-media',
+  storage_path TEXT,
+  owner_id TEXT,
+  data BLOB NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_stored_files_owner ON stored_files(owner_id, created_at DESC);
 `);
 
 const profileCols = db.prepare('PRAGMA table_info(profiles)').all() as Array<{ name: string }>;
@@ -481,21 +536,25 @@ if (!profileCols.some((c) => c.name === 'birth_date')) {
 if (!profileCols.some((c) => c.name === 'blou_id')) {
   db.exec('ALTER TABLE profiles ADD COLUMN blou_id TEXT;');
 }
+if (!profileCols.some((c) => c.name === 'avatar_storage_path')) {
+  db.exec('ALTER TABLE profiles ADD COLUMN avatar_storage_path TEXT;');
+}
+if (!profileCols.some((c) => c.name === 'avatar_storage_path')) {
+  db.exec('ALTER TABLE profiles ADD COLUMN avatar_storage_path TEXT;');
+}
 
 const settingsCols = db.prepare('PRAGMA table_info(user_settings)').all() as Array<{ name: string }>;
 if (!settingsCols.some((c) => c.name === 'biometric_enabled')) {
   db.exec('ALTER TABLE user_settings ADD COLUMN biometric_enabled INTEGER NOT NULL DEFAULT 0;');
 }
 
-const BLOU_ID_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+const attachmentCols = db.prepare('PRAGMA table_info(attachments)').all() as Array<{ name: string }>;
+if (!attachmentCols.some((c) => c.name === 'storage_path')) {
+  db.exec('ALTER TABLE attachments ADD COLUMN storage_path TEXT;');
+}
+
 function createRandomBlouIdCandidate(): string {
-  let p1 = '';
-  let p2 = '';
-  for (let i = 0; i < 4; i++) {
-    p1 += BLOU_ID_ALPHABET[crypto.randomInt(0, BLOU_ID_ALPHABET.length)];
-    p2 += BLOU_ID_ALPHABET[crypto.randomInt(0, BLOU_ID_ALPHABET.length)];
-  }
-  return `BLU-${p1}-${p2}`;
+  return `BLOU-${crypto.randomInt(100000, 1000000)}`;
 }
 
 const missingBlouIds = db

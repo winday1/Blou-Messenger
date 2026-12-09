@@ -3,6 +3,7 @@ import type { Express } from 'express';
 import { type AuthRequest, requireAuth } from './auth.ts';
 import { db } from './db.ts';
 import { formatProfile, isBlockedBetween } from './helpers.ts';
+import { hasStoredFileBackup, resolveSafeUploadPath } from './uploads.ts';
 
 export type LiveStatus = 'PREPARING' | 'SCHEDULED' | 'LIVE' | 'PAUSED' | 'ENDED' | 'CANCELLED';
 export type LiveCategory =
@@ -117,6 +118,107 @@ function hydrateParticipant(row: Record<string, any>, viewerId: string) {
   };
 }
 
+function resolveLiveAssetUrl(raw: unknown): string | null {
+  if (!raw) return null;
+  const str = String(raw).trim();
+  if (!str) return null;
+  if (str.startsWith('/uploads/')) {
+    return resolveSafeUploadPath(str) || hasStoredFileBackup(str) ? str : null;
+  }
+  return str;
+}
+
+export function computeUserBadge(userId: string) {
+  const followRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM user_follows WHERE following_id = ?')
+    .get(userId) as { cnt: number };
+  const liveRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM live_sessions WHERE creator_id = ?')
+    .get(userId) as { cnt: number };
+  const storyRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM live_stories WHERE user_id = ?')
+    .get(userId) as { cnt: number };
+  const commentRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM live_comments WHERE user_id = ? AND is_deleted = 0')
+    .get(userId) as { cnt: number };
+  const reactionRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM live_reactions WHERE user_id = ?')
+    .get(userId) as { cnt: number };
+  const cheersReceivedRow = db
+    .prepare('SELECT COALESCE(SUM(points), 0) AS total FROM live_cheers WHERE recipient_id = ?')
+    .get(userId) as { total: number };
+  const cheersSentRow = db
+    .prepare('SELECT COALESCE(SUM(points), 0) AS total FROM live_cheers WHERE sender_id = ?')
+    .get(userId) as { total: number };
+
+  const followerCount = Number(followRow?.cnt || 0);
+  const liveCount = Number(liveRow?.cnt || 0);
+  const storyCount = Number(storyRow?.cnt || 0);
+  const commentCount = Number(commentRow?.cnt || 0);
+  const reactionCount = Number(reactionRow?.cnt || 0);
+  const cheersReceived = Number(cheersReceivedRow?.total || 0);
+  const cheersSent = Number(cheersSentRow?.total || 0);
+
+  const points =
+    followerCount * 20 +
+    liveCount * 50 +
+    storyCount * 15 +
+    commentCount * 5 +
+    reactionCount * 2 +
+    cheersReceived +
+    Math.floor(cheersSent * 0.5);
+
+  const level = Math.max(1, Math.floor(points / 100) + 1);
+  const tier: 'starter' | 'rising' | 'creator' | 'elite' =
+    points >= 1000 ? 'elite' : points >= 300 ? 'creator' : points >= 100 ? 'rising' : 'starter';
+
+  return {
+    level,
+    points,
+    tier,
+    isVerifiedCreator: liveCount >= 1 || followerCount >= 5 || points >= 200,
+  };
+}
+
+function hydrateLiveStory(row: Record<string, any>, viewerId: string) {
+  const author = db.prepare('SELECT * FROM profiles WHERE id = ?').get(row.user_id) as Record<string, any> | undefined;
+  const activeLiveRow = db
+    .prepare(
+      `SELECT id FROM live_sessions
+       WHERE creator_id = ? AND status = 'LIVE' AND visibility = 'public'
+       ORDER BY started_at DESC LIMIT 1`
+    )
+    .get(row.user_id) as { id: string } | undefined;
+
+  const viewCountRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM live_story_views WHERE story_id = ?')
+    .get(row.id) as { cnt: number };
+  const isViewed = Boolean(
+    db.prepare('SELECT 1 FROM live_story_views WHERE story_id = ? AND user_id = ?').get(row.id, viewerId)
+  );
+  const isLiked = Boolean(
+    db.prepare('SELECT 1 FROM live_story_likes WHERE story_id = ? AND user_id = ?').get(row.id, viewerId)
+  );
+
+  return {
+    id: row.id,
+    userId: row.user_id,
+    mediaUrl: resolveLiveAssetUrl(row.media_url),
+    mediaType: (row.media_type || 'image') as 'image' | 'video' | 'text',
+    caption: row.caption || '',
+    bgStyle: row.bg_style || 'noir',
+    likesCount: Number(row.likes_count || 0),
+    viewCount: Number(viewCountRow?.cnt || 0),
+    isViewed,
+    isLiked,
+    activeLiveId: activeLiveRow?.id || null,
+    expiresAt: row.expires_at,
+    createdAt: row.created_at,
+    author: author ? formatProfile(author, viewerId) : null,
+    authorBadge: computeUserBadge(row.user_id),
+  };
+}
+
 function hydrateInvitation(row: Record<string, any>, viewerId: string) {
   const inviter = db.prepare('SELECT * FROM profiles WHERE id = ?').get(row.inviter_id) as Record<string, any> | undefined;
   const invitee = db.prepare('SELECT * FROM profiles WHERE id = ?').get(row.invitee_id) as Record<string, any> | undefined;
@@ -141,7 +243,7 @@ function hydrateInvitation(row: Record<string, any>, viewerId: string) {
     liveTitle: live?.title || '',
     liveCategory: live?.category || 'general',
     liveStatus: live?.status || 'PREPARING',
-    liveCoverUrl: live?.cover_url || null,
+    liveCoverUrl: resolveLiveAssetUrl(live?.cover_url),
   };
 }
 
@@ -156,6 +258,7 @@ function hydrateComment(row: Record<string, any>, viewerId: string) {
     isDeleted: Boolean(row.is_deleted),
     createdAt: row.created_at,
     author: author ? formatProfile(author, viewerId) : null,
+    authorBadge: computeUserBadge(row.user_id),
   };
 }
 
@@ -233,21 +336,43 @@ export function hydrateLiveSession(liveRow: Record<string, any>, viewerId: strin
     reactionCounts[r.reaction] = Number(r.cnt || 0);
   }
 
+  const cheerRow = db
+    .prepare('SELECT COALESCE(SUM(points), 0) AS total FROM live_cheers WHERE live_id = ?')
+    .get(liveRow.id) as { total: number };
+
+  const commentCountRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM live_comments WHERE live_id = ? AND is_deleted = 0')
+    .get(liveRow.id) as { cnt: number };
+
+  const activeViewerRows = db
+    .prepare(
+      `SELECT p.* FROM live_viewers lv
+       JOIN profiles p ON p.id = lv.user_id
+       WHERE lv.live_id = ? AND lv.is_active = 1
+       ORDER BY lv.last_heartbeat_at DESC
+       LIMIT 6`
+    )
+    .all(liveRow.id) as Array<Record<string, any>>;
+
   return {
     id: liveRow.id,
     creatorId: liveRow.creator_id,
     creator: creatorRow ? formatProfile(creatorRow, viewerId) : null,
+    creatorBadge: computeUserBadge(liveRow.creator_id),
     creatorFollowerCount: Number(followerRow?.cnt || 0),
     isFollowingCreator,
     title: liveRow.title,
     description: liveRow.description || '',
     category: liveRow.category as LiveCategory,
-    coverUrl: liveRow.cover_url || null,
+    coverUrl: resolveLiveAssetUrl(liveRow.cover_url),
     visibility: liveRow.visibility as 'public' | 'private',
     mode: liveRow.mode as 'solo' | 'guests',
     status: liveRow.status as LiveStatus,
     viewerCount,
     peakViewerCount: Number(liveRow.peak_viewer_count || 0),
+    cheerTotal: Number(cheerRow?.total || 0),
+    commentCount: Number(commentCountRow?.cnt || 0),
+    activeViewers: activeViewerRows.map((v) => formatProfile(v, viewerId)),
     providerName: liveRow.provider_name || 'unconfigured',
     providerRoomName: liveRow.provider_room_name || null,
     micEnabled: Boolean(liveRow.mic_enabled),
@@ -389,7 +514,34 @@ export function registerLiveRoutes(app: Express, deps: LiveRouteDeps) {
         isFollowing: Boolean(
           db.prepare('SELECT 1 FROM user_follows WHERE follower_id = ? AND following_id = ?').get(viewerId, c.id)
         ),
+        badge: computeUserBadge(c.id),
       }));
+
+    const nowIso = new Date().toISOString();
+    const storyRows = db
+      .prepare(
+        `SELECT ls.* FROM live_stories ls
+         JOIN profiles p ON p.id = ls.user_id
+         WHERE ls.expires_at > ?
+           AND NOT EXISTS (
+             SELECT 1 FROM blocked_users b
+             WHERE (b.blocker_id = ? AND b.blocked_id = ls.user_id) OR (b.blocker_id = ls.user_id AND b.blocked_id = ?)
+           )
+         ORDER BY (ls.user_id = ?) DESC, ls.created_at DESC
+         LIMIT 60`
+      )
+      .all(nowIso, viewerId, viewerId, viewerId) as Array<Record<string, any>>;
+
+    const stories = storyRows
+      .filter((s) => {
+        if (!q) return true;
+        const author = db.prepare('SELECT first_name, last_name, username FROM profiles WHERE id = ?').get(s.user_id) as
+          | { first_name: string; last_name: string; username: string }
+          | undefined;
+        const text = `${s.caption || ''} ${author?.first_name || ''} ${author?.last_name || ''} ${author?.username || ''}`.toLowerCase();
+        return text.includes(q);
+      })
+      .map((s) => hydrateLiveStory(s, viewerId));
 
     res.json({
       activeLives,
@@ -398,6 +550,8 @@ export function registerLiveRoutes(app: Express, deps: LiveRouteDeps) {
       discoverCreators,
       mySessions,
       myInvitations: myInvitationRows.map((i) => hydrateInvitation(i, viewerId)),
+      stories,
+      myBadge: computeUserBadge(viewerId),
     });
   });
 
@@ -1223,5 +1377,170 @@ export function registerLiveRoutes(app: Express, deps: LiveRouteDeps) {
     );
 
     res.json({ hasReminder, reminderCount });
+  });
+
+  // 11. Cheers / Star Gifts inside LIVE
+  app.post('/api/live/sessions/:id/cheers', requireAuth, (req: AuthRequest, res) => {
+    const liveRow = db.prepare('SELECT * FROM live_sessions WHERE id = ?').get(req.params.id) as
+      | Record<string, any>
+      | undefined;
+    if (!liveRow) return res.status(404).json({ error: 'LIVE introuvable.' });
+    if (!canUserAccessLive(liveRow, req.userId!)) {
+      return res.status(403).json({ error: 'Accès refusé.' });
+    }
+    if (liveRow.status !== 'LIVE') {
+      return res.status(400).json({ error: 'Les encouragements sont disponibles pendant le LIVE.' });
+    }
+
+    const rawPoints = Number(req.body?.points || 10);
+    const points = [10, 25, 50, 100].includes(rawPoints) ? rawPoints : 10;
+    const label = String(req.body?.label || '★').slice(0, 12) || '★';
+    const now = new Date().toISOString();
+    const cheerId = crypto.randomUUID();
+
+    db.prepare(
+      'INSERT INTO live_cheers (id, live_id, sender_id, recipient_id, points, label, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    ).run(cheerId, liveRow.id, req.userId!, liveRow.creator_id, points, label, now);
+
+    const senderRow = db.prepare('SELECT * FROM profiles WHERE id = ?').get(req.userId!) as Record<string, any> | undefined;
+    const totalRow = db
+      .prepare('SELECT COALESCE(SUM(points), 0) AS total FROM live_cheers WHERE live_id = ?')
+      .get(liveRow.id) as { total: number };
+    const creatorBadge = computeUserBadge(liveRow.creator_id);
+    const senderBadge = computeUserBadge(req.userId!);
+
+    const payload = {
+      id: cheerId,
+      liveId: liveRow.id,
+      senderId: req.userId!,
+      senderName: senderRow ? `${senderRow.first_name} ${senderRow.last_name}`.trim() : 'BLOU',
+      senderAvatarUrl: senderRow ? formatProfile(senderRow, req.userId!).avatarUrl : null,
+      senderBadge,
+      points,
+      label,
+      cheerTotal: Number(totalRow?.total || 0),
+      creatorBadge,
+      createdAt: now,
+    };
+
+    deps.broadcastToLive(liveRow.id, 'live:cheer', payload);
+    res.status(201).json(payload);
+  });
+
+  // 12. Real-time Stories in BLOU LIVE (24h ephemeral photo/video/text stories)
+  app.get('/api/live/stories', requireAuth, (req: AuthRequest, res) => {
+    const viewerId = req.userId!;
+    const nowIso = new Date().toISOString();
+    const rows = db
+      .prepare(
+        `SELECT ls.* FROM live_stories ls
+         WHERE ls.expires_at > ?
+           AND NOT EXISTS (
+             SELECT 1 FROM blocked_users b
+             WHERE (b.blocker_id = ? AND b.blocked_id = ls.user_id) OR (b.blocker_id = ls.user_id AND b.blocked_id = ?)
+           )
+         ORDER BY (ls.user_id = ?) DESC, ls.created_at DESC
+         LIMIT 60`
+      )
+      .all(nowIso, viewerId, viewerId, viewerId) as Array<Record<string, any>>;
+
+    res.json({ stories: rows.map((r) => hydrateLiveStory(r, viewerId)) });
+  });
+
+  app.post('/api/live/stories', requireAuth, (req: AuthRequest, res) => {
+    const rawMediaUrl = req.body?.mediaUrl ? String(req.body.mediaUrl).trim() : null;
+    const mediaType: 'image' | 'video' | 'text' =
+      req.body?.mediaType === 'video' ? 'video' : req.body?.mediaType === 'text' ? 'text' : 'image';
+    const caption = String(req.body?.caption || '').trim().slice(0, 280);
+    const bgStyle = ['noir', 'slate', 'light'].includes(String(req.body?.bgStyle))
+      ? String(req.body.bgStyle)
+      : 'noir';
+
+    if (mediaType !== 'text') {
+      if (
+        !rawMediaUrl ||
+        !/^\/uploads\/[a-zA-Z0-9._-]+$/.test(rawMediaUrl) ||
+        (!resolveSafeUploadPath(rawMediaUrl) && !hasStoredFileBackup(rawMediaUrl))
+      ) {
+        return res.status(400).json({ error: 'Média de story invalide ou manquant.' });
+      }
+    } else if (!caption) {
+      return res.status(400).json({ error: 'Écrivez un message pour publier une story texte.' });
+    }
+
+    const storyId = crypto.randomUUID();
+    const now = new Date();
+    const createdAt = now.toISOString();
+    const expiresAt = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString();
+
+    db.prepare(
+      `INSERT INTO live_stories (id, user_id, media_url, media_type, caption, bg_style, likes_count, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`
+    ).run(storyId, req.userId!, rawMediaUrl, mediaType, caption, bgStyle, expiresAt, createdAt);
+
+    const row = db.prepare('SELECT * FROM live_stories WHERE id = ?').get(storyId) as Record<string, any>;
+    const hydrated = hydrateLiveStory(row, req.userId!);
+    res.status(201).json({ story: hydrated });
+  });
+
+  app.post('/api/live/stories/:id/view', requireAuth, (req: AuthRequest, res) => {
+    const story = db.prepare('SELECT * FROM live_stories WHERE id = ?').get(req.params.id) as
+      | Record<string, any>
+      | undefined;
+    if (!story) return res.status(404).json({ error: 'Story introuvable.' });
+
+    db.prepare(
+      `INSERT OR IGNORE INTO live_story_views (story_id, user_id, viewed_at) VALUES (?, ?, ?)`
+    ).run(story.id, req.userId!, new Date().toISOString());
+
+    const cntRow = db
+      .prepare('SELECT COUNT(*) AS cnt FROM live_story_views WHERE story_id = ?')
+      .get(story.id) as { cnt: number };
+
+    res.json({ isViewed: true, viewCount: Number(cntRow?.cnt || 0) });
+  });
+
+  app.post('/api/live/stories/:id/like', requireAuth, (req: AuthRequest, res) => {
+    const story = db.prepare('SELECT * FROM live_stories WHERE id = ?').get(req.params.id) as
+      | Record<string, any>
+      | undefined;
+    if (!story) return res.status(404).json({ error: 'Story introuvable.' });
+
+    const existing = db
+      .prepare('SELECT 1 FROM live_story_likes WHERE story_id = ? AND user_id = ?')
+      .get(story.id, req.userId!);
+
+    let isLiked = false;
+    if (existing) {
+      db.prepare('DELETE FROM live_story_likes WHERE story_id = ? AND user_id = ?').run(story.id, req.userId!);
+      isLiked = false;
+    } else {
+      db.prepare('INSERT INTO live_story_likes (story_id, user_id, created_at) VALUES (?, ?, ?)').run(
+        story.id,
+        req.userId!,
+        new Date().toISOString()
+      );
+      isLiked = true;
+    }
+
+    const cntRow = db
+      .prepare('SELECT COUNT(*) AS cnt FROM live_story_likes WHERE story_id = ?')
+      .get(story.id) as { cnt: number };
+    const likesCount = Number(cntRow?.cnt || 0);
+    db.prepare('UPDATE live_stories SET likes_count = ? WHERE id = ?').run(likesCount, story.id);
+
+    res.json({ isLiked, likesCount });
+  });
+
+  app.delete('/api/live/stories/:id', requireAuth, (req: AuthRequest, res) => {
+    const story = db.prepare('SELECT * FROM live_stories WHERE id = ?').get(req.params.id) as
+      | Record<string, any>
+      | undefined;
+    if (!story) return res.status(404).json({ error: 'Story introuvable.' });
+    if (story.user_id !== req.userId) {
+      return res.status(403).json({ error: 'Seul l’auteur peut supprimer cette story.' });
+    }
+    db.prepare('DELETE FROM live_stories WHERE id = ?').run(story.id);
+    res.json({ ok: true });
   });
 }

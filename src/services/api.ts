@@ -1,13 +1,20 @@
 import { Preferences } from '@capacitor/preferences';
 
-const rawBaseUrl = (import.meta.env.VITE_API_BASE_URL as string || '').trim();
+const rawBaseUrl = ((import.meta as any).env?.VITE_API_BASE_URL as string || '').trim();
 const apiBaseUrl = rawBaseUrl.replace(/\/+$/, '');
 
-let memoryToken: string | null = null;
-let tokenLoaded = false;
+let memoryToken: string | null = (() => {
+  try {
+    return localStorage.getItem('blou_auth_token_sync');
+  } catch {
+    return null;
+  }
+})();
+let tokenLoaded = true;
 const tokenLoadPromise = Preferences.get({ key: 'blou_auth_token' }).then(({ value }) => {
-  if (value) {
+  if (value && !memoryToken) {
     memoryToken = value;
+    try { localStorage.setItem('blou_auth_token_sync', value); } catch {}
   }
   tokenLoaded = true;
 }).catch(() => {
@@ -25,8 +32,10 @@ export async function setMemoryAuthToken(token: string | null) {
   memoryToken = token;
   try {
     if (token) {
+      localStorage.setItem('blou_auth_token_sync', token);
       await Preferences.set({ key: 'blou_auth_token', value: token });
     } else {
+      localStorage.removeItem('blou_auth_token_sync');
       await Preferences.remove({ key: 'blou_auth_token' });
     }
   } catch {
@@ -36,6 +45,20 @@ export async function setMemoryAuthToken(token: string | null) {
 
 export function getMemoryAuthToken(): string | null {
   return memoryToken;
+}
+
+export function getWsUrl(token: string): string {
+  if (apiBaseUrl) {
+    try {
+      const parsed = new URL(apiBaseUrl);
+      const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${wsProto}//${parsed.host}/ws?token=${encodeURIComponent(token)}`;
+    } catch {
+      // fallback below
+    }
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`;
 }
 
 export async function apiFetch<T = any>(path: string, options: RequestInit = {}): Promise<T> {
@@ -84,15 +107,32 @@ export async function apiFetch<T = any>(path: string, options: RequestInit = {})
   return data as T;
 }
 
-export async function uploadMediaFile(file: File): Promise<{
+export function resolveMediaUrl(url: string): string {
+  if (!url) return '';
+  if (/^(https?:|blob:|data:)/i.test(url)) return url;
+  if (apiBaseUrl && url.startsWith('/')) {
+    return `${apiBaseUrl}${url}`;
+  }
+  return url;
+}
+
+export async function uploadMediaFile(
+  file: File,
+  purpose: 'avatar' | 'chat' | 'live' | 'circle' = 'chat'
+): Promise<{
   url: string;
+  publicUrl?: string | null;
   fileName: string;
   mimeType: string;
   sizeBytes: number;
+  storagePath?: string | null;
 }> {
+  if (!file || file.size <= 0) {
+    throw new Error('Le fichier sélectionné est vide.');
+  }
   const form = new FormData();
-  form.append('file', file);
-  return apiFetch('/api/upload', {
+  form.append('file', file, file.name);
+  return apiFetch(`/api/upload?purpose=${encodeURIComponent(purpose)}`, {
     method: 'POST',
     body: form,
   });

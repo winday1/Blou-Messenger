@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { TRANSLATIONS, type TranslationStrings } from '../i18n/translations';
-import { apiFetch, ensureTokenLoaded, getMemoryAuthToken, setMemoryAuthToken } from '../services/api';
+import { apiFetch, ensureTokenLoaded, getMemoryAuthToken, getWsUrl, setMemoryAuthToken } from '../services/api';
 import type {
   CallRecord,
   Circle,
@@ -25,6 +25,7 @@ export interface OutboxItem {
     mimeType: string;
     sizeBytes: number;
     url: string;
+    storagePath?: string | null;
     durationSec?: number | null;
   }>;
   createdAt: string;
@@ -61,6 +62,8 @@ interface BlouContextValue {
   outgoingConnectionRequests: ConnectionRequestItem[];
   selectedBlouIdUsername: string | null;
   setSelectedBlouIdUsername: (u: string | null) => void;
+  isInspectingChatProfile: boolean;
+  setIsInspectingChatProfile: (v: boolean) => void;
   pendingLiveId: string | null;
   setPendingLiveId: (id: string | null) => void;
   incomingCall: IncomingCallPayload | null;
@@ -122,6 +125,40 @@ const BlouContext = createContext<BlouContextValue | null>(null);
 const PREF_THEME_KEY = 'blou_pref_theme';
 const PREF_LANG_KEY = 'blou_pref_lang';
 
+function getOutboxStorageKey(userId: string) {
+  return `blou_outbox_${userId}`;
+}
+
+function readStoredOutbox(userId: string): OutboxItem[] {
+  try {
+    const raw = localStorage.getItem(getOutboxStorageKey(userId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredOutbox(userId: string, items: OutboxItem[]) {
+  try {
+    const key = getOutboxStorageKey(userId);
+    if (items.length === 0) {
+      localStorage.removeItem(key);
+    } else {
+      localStorage.setItem(key, JSON.stringify(items));
+    }
+  } catch {
+    // ignore storage quota failures
+  }
+}
+
+function isTransientSendError(err: any): boolean {
+  const status = typeof err?.status === 'number' ? err.status : undefined;
+  if (status === undefined) return true; // network/offline error
+  return status === 408 || status === 429 || status >= 500;
+}
+
 export function BlouProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [settings, setSettings] = useState<UserSettings | null>(null);
@@ -150,6 +187,7 @@ export function BlouProvider({ children }: { children: React.ReactNode }) {
   const [incomingConnectionRequests, setIncomingConnectionRequests] = useState<ConnectionRequestItem[]>([]);
   const [outgoingConnectionRequests, setOutgoingConnectionRequests] = useState<ConnectionRequestItem[]>([]);
   const [selectedBlouIdUsername, setSelectedBlouIdUsername] = useState<string | null>(null);
+  const [isInspectingChatProfile, setIsInspectingChatProfile] = useState(false);
   const [pendingLiveId, setPendingLiveId] = useState<string | null>(null);
   const [incomingCall, setIncomingCall] = useState<IncomingCallPayload | null>(null);
   const [activeCall, setActiveCall] = useState<BlouContextValue['activeCall']>(null);
@@ -164,6 +202,65 @@ export function BlouProvider({ children }: { children: React.ReactNode }) {
   const wsSignalListeners = useRef<Set<(event: string, payload: any) => void>>(new Set());
   const outboxRef = useRef<OutboxItem[]>(outbox);
   outboxRef.current = outbox;
+  const typingTimersRef = useRef<Map<string, number>>(new Map());
+
+  const clearAllTypingIndicators = useCallback(() => {
+    for (const timerId of typingTimersRef.current.values()) {
+      clearTimeout(timerId);
+    }
+    typingTimersRef.current.clear();
+    setTypingUsersByConv({});
+  }, []);
+
+  const clearTypingUser = useCallback((conversationId: string, typerId: string) => {
+    const key = `${conversationId}:${typerId}`;
+    const existingTimer = typingTimersRef.current.get(key);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      typingTimersRef.current.delete(key);
+    }
+    setTypingUsersByConv((prev) => {
+      const list = prev[conversationId];
+      if (!list || !list.includes(typerId)) return prev;
+      const nextList = list.filter((id) => id !== typerId);
+      if (nextList.length === 0) {
+        const { [conversationId]: _removed, ...rest } = prev;
+        return rest;
+      }
+      return { ...prev, [conversationId]: nextList };
+    });
+  }, []);
+
+  const markTypingUser = useCallback(
+    (conversationId: string, typerId: string) => {
+      const key = `${conversationId}:${typerId}`;
+      const existingTimer = typingTimersRef.current.get(key);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+      }
+      const timerId = window.setTimeout(() => {
+        clearTypingUser(conversationId, typerId);
+      }, 5500);
+      typingTimersRef.current.set(key, timerId);
+
+      setTypingUsersByConv((prev) => {
+        const cur = prev[conversationId] || [];
+        if (cur.includes(typerId)) return prev;
+        return { ...prev, [conversationId]: [...cur, typerId] };
+      });
+    },
+    [clearTypingUser]
+  );
+
+  useEffect(() => {
+    if (!user?.id) return;
+    setOutbox(readStoredOutbox(user.id));
+  }, [user?.id]);
+
+  useEffect(() => {
+    if (!user?.id) return;
+    writeStoredOutbox(user.id, outbox);
+  }, [user?.id, outbox]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -196,8 +293,19 @@ export function BlouProvider({ children }: { children: React.ReactNode }) {
 
   const refreshConversations = useCallback(async () => {
     if (!getMemoryAuthToken()) return;
-    const data = await apiFetch<{ conversations: Conversation[] }>('/api/conversations');
-    setConversations(data.conversations);
+    try {
+      const data = await apiFetch<{ conversations: Conversation[] }>('/api/conversations');
+      if (Array.isArray(data.conversations)) {
+        setConversations((prev) => {
+          if (data.conversations.length === 0 && prev.length > 0) {
+            return prev;
+          }
+          return data.conversations;
+        });
+      }
+    } catch {
+      // ignore transient refresh errors
+    }
   }, []);
 
   const refreshCircles = useCallback(async (q?: string) => {
@@ -259,9 +367,12 @@ export function BlouProvider({ children }: { children: React.ReactNode }) {
           refreshCalls().catch(() => {});
           refreshConnectionRequests().catch(() => {});
         }
-      } catch {
-        // Token invalid or expired
-        await setMemoryAuthToken(null);
+      } catch (err: any) {
+        // Only clear session on explicit 401 Unauthorized or 403 Forbidden.
+        // Network errors, timeouts, or 5xx server errors must NEVER log out the user.
+        if (err?.status === 401 || err?.status === 403) {
+          await setMemoryAuthToken(null);
+        }
       } finally {
         if (!cancelled) setAuthInitializing(false);
       }
@@ -284,7 +395,21 @@ export function BlouProvider({ children }: { children: React.ReactNode }) {
         const older = data.messages.filter((m) => !existingIds.has(m.id));
         return { ...prev, [conversationId]: [...older, ...existing] };
       }
-      return { ...prev, [conversationId]: data.messages };
+      const fetchedIds = new Set(data.messages.map((m) => m.id));
+      const fetchedClientIds = new Set(
+        data.messages.map((m) => m.clientMessageId).filter((cid): cid is string => Boolean(cid))
+      );
+      const earliestFetchedAt = data.messages[0]?.createdAt;
+      const preservedOlder = earliestFetchedAt
+        ? existing.filter((m) => !fetchedIds.has(m.id) && m.createdAt < earliestFetchedAt && !m.id.startsWith('temp-'))
+        : [];
+      const preservedPending = existing.filter(
+        (m) => m.id.startsWith('temp-') && (!m.clientMessageId || !fetchedClientIds.has(m.clientMessageId))
+      );
+      const merged = [...preservedOlder, ...data.messages, ...preservedPending].sort((a, b) =>
+        a.createdAt.localeCompare(b.createdAt)
+      );
+      return { ...prev, [conversationId]: merged };
     });
     setPinnedByConv((prev) => ({ ...prev, [conversationId]: data.pinnedMessages }));
     return data.hasMore;
@@ -293,9 +418,10 @@ export function BlouProvider({ children }: { children: React.ReactNode }) {
   const flushOutbox = useCallback(async () => {
     const queue = [...outboxRef.current];
     if (!queue.length || !getMemoryAuthToken()) return;
+    let flushedAny = false;
     for (const item of queue) {
       try {
-        await apiFetch(`/api/conversations/${item.conversationId}/messages`, {
+        const res = await apiFetch<{ message: Message }>(`/api/conversations/${item.conversationId}/messages`, {
           method: 'POST',
           body: JSON.stringify({
             clientMessageId: item.clientMessageId,
@@ -305,12 +431,33 @@ export function BlouProvider({ children }: { children: React.ReactNode }) {
             attachments: item.attachments,
           }),
         });
+        flushedAny = true;
         setOutbox((prev) => prev.filter((o) => o.clientMessageId !== item.clientMessageId));
-      } catch {
+        setMessagesByConv((prev) => {
+          const list = prev[item.conversationId] || [];
+          const hasMatch = list.some((m) => m.id === res.message.id || m.clientMessageId === item.clientMessageId);
+          return {
+            ...prev,
+            [item.conversationId]: hasMatch
+              ? list.map((m) =>
+                  m.id === res.message.id || m.clientMessageId === item.clientMessageId ? res.message : m
+                )
+              : [...list, res.message],
+          };
+        });
+      } catch (err: any) {
+        if (!isTransientSendError(err)) {
+          // Permanent server rejection (e.g. 403/400): drop from queue so subsequent messages aren't blocked
+          setOutbox((prev) => prev.filter((o) => o.clientMessageId !== item.clientMessageId));
+          continue;
+        }
         break;
       }
     }
-  }, []);
+    if (flushedAny) {
+      refreshConversations().catch(() => {});
+    }
+  }, [refreshConversations]);
 
   // WebSocket lifecycle with auto-reconnect
   useEffect(() => {
@@ -331,8 +478,7 @@ export function BlouProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`);
+      const ws = new WebSocket(getWsUrl(token));
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -340,6 +486,9 @@ export function BlouProvider({ children }: { children: React.ReactNode }) {
         setConnectionState('online');
         flushOutbox();
         refreshConversations().catch(() => {});
+        if (activeConversationIdRef.current) {
+          loadMessages(activeConversationIdRef.current).catch(() => {});
+        }
       };
 
       ws.onmessage = (evt) => {
@@ -352,6 +501,7 @@ export function BlouProvider({ children }: { children: React.ReactNode }) {
 
           if (event === 'message:new') {
             const msg = payload as Message;
+            clearTypingUser(msg.conversationId, msg.senderId);
             setMessagesByConv((prev) => {
               const list = prev[msg.conversationId] || [];
               if (list.some((m) => m.id === msg.id || (msg.clientMessageId && m.clientMessageId === msg.clientMessageId))) {
@@ -412,19 +562,38 @@ export function BlouProvider({ children }: { children: React.ReactNode }) {
             refreshConversations().catch(() => {});
           } else if (event === 'typing:start') {
             const { conversationId, userId: typerId } = payload;
-            setTypingUsersByConv((prev) => {
-              const cur = prev[conversationId] || [];
-              if (cur.includes(typerId)) return prev;
-              return { ...prev, [conversationId]: [...cur, typerId] };
-            });
+            if (conversationId && typerId && typerId !== user.id) {
+              markTypingUser(conversationId, typerId);
+            }
           } else if (event === 'typing:stop') {
             const { conversationId, userId: typerId } = payload;
-            setTypingUsersByConv((prev) => ({
-              ...prev,
-              [conversationId]: (prev[conversationId] || []).filter((id) => id !== typerId),
-            }));
+            if (conversationId && typerId) {
+              clearTypingUser(conversationId, typerId);
+            }
           } else if (event === 'presence:update') {
             const { userId: peerId, isOnline, lastSeenAt } = payload;
+            if (!isOnline && peerId) {
+              for (const key of Array.from(typingTimersRef.current.keys())) {
+                if (key.endsWith(`:${peerId}`)) {
+                  const [convId] = key.split(':');
+                  clearTypingUser(convId, peerId);
+                }
+              }
+              setTypingUsersByConv((prev) => {
+                let changed = false;
+                const next: Record<string, string[]> = {};
+                for (const [convId, ids] of Object.entries(prev)) {
+                  if (ids.includes(peerId)) {
+                    changed = true;
+                    const filtered = ids.filter((id) => id !== peerId);
+                    if (filtered.length > 0) next[convId] = filtered;
+                  } else {
+                    next[convId] = ids;
+                  }
+                }
+                return changed ? next : prev;
+              });
+            }
             setConversations((prev) =>
               prev.map((c) => ({
                 ...c,
@@ -453,6 +622,7 @@ export function BlouProvider({ children }: { children: React.ReactNode }) {
       };
 
       ws.onclose = () => {
+        clearAllTypingIndicators();
         if (cancelled) return;
         setConnectionState(navigator.onLine ? 'reconnecting' : 'offline');
         const delay = Math.min(1000 * Math.pow(2, attempt), 15000);
@@ -466,6 +636,7 @@ export function BlouProvider({ children }: { children: React.ReactNode }) {
       connect();
     };
     const handleOffline = () => {
+      clearAllTypingIndicators();
       setConnectionState('offline');
     };
 
@@ -478,9 +649,10 @@ export function BlouProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      clearAllTypingIndicators();
       wsRef.current?.close();
     };
-  }, [user, flushOutbox, refreshConversations, loadMessages]);
+  }, [user, flushOutbox, refreshConversations, loadMessages, markTypingUser, clearTypingUser, clearAllTypingIndicators]);
 
   const completeLogin = useCallback((token: string, nextUser: UserProfile, nextSettings: UserSettings) => {
     setMemoryAuthToken(token);
@@ -512,6 +684,8 @@ export function BlouProvider({ children }: { children: React.ReactNode }) {
     setSettings(null);
     setConversations([]);
     setMessagesByConv({});
+    setOutbox([]);
+    clearAllTypingIndicators();
     setActiveConversationId(null);
     setCircles([]);
     setNotifications([]);
@@ -519,7 +693,7 @@ export function BlouProvider({ children }: { children: React.ReactNode }) {
     setOutgoingConnectionRequests([]);
     setActiveCall(null);
     setIncomingCall(null);
-  }, []);
+  }, [clearAllTypingIndicators]);
 
   const refreshSettings = useCallback(async (patch: Partial<UserSettings> & { appLockPin?: string | null }) => {
     const res = await apiFetch<{ settings: UserSettings }>('/api/settings', {
@@ -629,7 +803,14 @@ export function BlouProvider({ children }: { children: React.ReactNode }) {
           ),
         }));
         refreshConversations().catch(() => {});
-      } catch {
+      } catch (err: any) {
+        if (!isTransientSendError(err)) {
+          setMessagesByConv((prev) => ({
+            ...prev,
+            [conversationId]: (prev[conversationId] || []).filter((m) => m.clientMessageId !== clientMessageId),
+          }));
+          throw err;
+        }
         setOutbox((prev) => [
           ...prev,
           {
@@ -680,8 +861,12 @@ export function BlouProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!user) return;
     const onSync = () => {
+      flushOutbox();
       refreshConversations().catch(() => {});
       refreshNotifications().catch(() => {});
+      if (activeConversationIdRef.current) {
+        loadMessages(activeConversationIdRef.current).catch(() => {});
+      }
     };
     window.addEventListener('focus', onSync);
     const onVisibility = () => {
@@ -692,7 +877,7 @@ export function BlouProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener('focus', onSync);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [user, refreshConversations, refreshNotifications]);
+  }, [user, flushOutbox, refreshConversations, refreshNotifications, loadMessages]);
 
   return (
     <BlouContext.Provider
@@ -719,6 +904,8 @@ export function BlouProvider({ children }: { children: React.ReactNode }) {
         outgoingConnectionRequests,
         selectedBlouIdUsername,
         setSelectedBlouIdUsername,
+        isInspectingChatProfile,
+        setIsInspectingChatProfile,
         pendingLiveId,
         setPendingLiveId,
         incomingCall,

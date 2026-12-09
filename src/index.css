@@ -176,3 +176,54 @@
   animation: blou-splash-brow-wink 560ms cubic-bezier(0.4, 0, 0.2, 1) 1220ms both;
 }
 
+@keyframes blou-typing-dot {
+  0%,
+  60%,
+  100% {
+    transform: translateY(0);
+    opacity: 0.35;
+  }
+  30% {
+    transform: translateY(-4px);
+    opacity: 1;
+  }
+}
+
+.blou-typing-dot {
+  animation: blou-typing-dot 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.blou-typing-dot-1 {
+  animation-delay: 0ms;
+}
+
+.blou-typing-dot-2 {
+  animation-delay: 160ms;
+}
+
+.blou-typing-dot-3 {
+  animation-delay: 320ms;
+}
+
+@keyframes blou-reaction-float {
+  0% {
+    opacity: 0;
+    transform: translateY(12px) scale(0.75);
+  }
+  20% {
+    opacity: 1;
+    transform: translateY(-10px) scale(1.05);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-140px) scale(0.95);
+  }
+}
+
+.blou-reaction-float {
+  animation: blou-reaction-float 2.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+

@@ -68,6 +68,7 @@ export function ProfileSection() {
     updateLanguage,
     refreshProfile,
     refreshSettings,
+    refreshConversations,
     setSelectedBlouIdUsername,
     logout,
   } = useBlou();
@@ -130,12 +131,16 @@ export function ProfileSection() {
     setSaving(true);
     setFeedback(null);
     try {
-      const up = await uploadMediaFile(file);
+      const up = await uploadMediaFile(file, 'avatar');
       const res = await apiFetch<{ user: UserProfile }>('/api/profile', {
         method: 'PATCH',
-        body: JSON.stringify({ avatarUrl: up.url }),
+        body: JSON.stringify({
+          avatarUrl: up.publicUrl || up.url,
+          avatarStoragePath: up.storagePath || null,
+        }),
       });
       refreshProfile(res.user);
+      refreshConversations().catch(() => {});
       setFeedback('Photo de profil mise à jour.');
     } catch (err: any) {
       setFeedback(err.message);
@@ -904,7 +909,7 @@ export function ProfileSection() {
                   </div>
                 </div>
                 <p className="text-xs text-[#8A8A8A] leading-relaxed">
-                  Application internationale de messagerie temps réel, appels audio/vidéo WebRTC, BLOU Circles, BLOU LIVE et assistant BLOU AI avec consentement explicite.
+                  Application internationale de messagerie temps réel, appels audio/vidéo WebRTC, BLOU Circles et BLOU LIVE.
                 </p>
                 <p className="text-xs text-[#8A8A8A]">
                   Les échanges sont sécurisés par authentification serveur, contrôle d’accès strict et politiques SQL/RLS préparées dans <span className="font-mono-tabular">supabase/schema.sql</span>.

@@ -113,6 +113,7 @@ export interface Attachment {
   mimeType: string;
   sizeBytes: number;
   url: string;
+  storagePath?: string | null;
   durationSec?: number | null;
 }
 
@@ -276,6 +277,31 @@ export interface LiveInvitation {
   liveCoverUrl?: string | null;
 }
 
+export interface LiveUserBadge {
+  level: number;
+  points: number;
+  tier: 'starter' | 'rising' | 'creator' | 'elite';
+  isVerifiedCreator: boolean;
+}
+
+export interface LiveStory {
+  id: string;
+  userId: string;
+  mediaUrl?: string | null;
+  mediaType: 'image' | 'video' | 'text';
+  caption: string;
+  bgStyle: 'noir' | 'slate' | 'light';
+  likesCount: number;
+  viewCount: number;
+  isViewed: boolean;
+  isLiked: boolean;
+  activeLiveId?: string | null;
+  expiresAt: string;
+  createdAt: string;
+  author?: UserProfile | null;
+  authorBadge?: LiveUserBadge | null;
+}
+
 export interface LiveComment {
   id: string;
   liveId: string;
@@ -285,6 +311,7 @@ export interface LiveComment {
   isDeleted: boolean;
   createdAt: string;
   author?: UserProfile | null;
+  authorBadge?: LiveUserBadge | null;
 }
 
 export interface LiveScheduleInfo {
@@ -300,6 +327,7 @@ export interface LiveSession {
   id: string;
   creatorId: string;
   creator?: UserProfile | null;
+  creatorBadge?: LiveUserBadge | null;
   creatorFollowerCount: number;
   isFollowingCreator: boolean;
   title: string;
@@ -311,6 +339,9 @@ export interface LiveSession {
   status: LiveStatus;
   viewerCount: number;
   peakViewerCount: number;
+  cheerTotal?: number;
+  commentCount?: number;
+  activeViewers?: UserProfile[];
   providerName: string;
   providerRoomName?: string | null;
   micEnabled: boolean;
@@ -331,6 +362,7 @@ export interface DiscoverCreator extends UserProfile {
   liveCount: number;
   activeLiveId?: string | null;
   isFollowing: boolean;
+  badge?: LiveUserBadge | null;
 }
 
 export interface LiveOverviewPayload {
@@ -340,6 +372,8 @@ export interface LiveOverviewPayload {
   discoverCreators: DiscoverCreator[];
   mySessions: LiveSession[];
   myInvitations: LiveInvitation[];
+  stories?: LiveStory[];
+  myBadge?: LiveUserBadge | null;
 }
 
 export interface CallRecord {

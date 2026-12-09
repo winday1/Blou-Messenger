@@ -1,6 +1,5 @@
 import {
   ArrowLeft,
-  Camera,
   Check,
   CheckCheck,
   ChevronRight,
@@ -10,19 +9,13 @@ import {
   Edit3,
   FileText,
   Forward,
-  Globe,
   Info,
   MessageSquare,
-  Mic,
-  Paperclip,
   Phone,
   Pin,
   QrCode,
   Reply,
   Search,
-  Send,
-  Sparkles,
-  Square,
   Star,
   Trash2,
   UserCheck,
@@ -30,15 +23,16 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useBlou } from '../context/BlouContext';
 import { formatLocalTime, getCountryByIso } from '../data/countries';
 import { apiFetch, uploadMediaFile } from '../services/api';
 import { compressImageFile, formatBytes } from '../services/media';
 import type { Message, PublicUserSearchItem } from '../types/blou';
 import { Avatar } from './Avatar';
+import { ChatComposer, type VoicePreviewData } from './ChatComposer';
 import { IntegratedUserProfile } from './IntegratedUserProfile';
-import { OptionPickerPage } from './OptionPickerPage';
+import { VoiceMessagePlayer } from './VoiceMessagePlayer';
 
 const QUICK_REACTIONS = ['👍', '❤️', '😂', '🔥', '👏', '🙏'];
 
@@ -59,6 +53,7 @@ export function ChatsSection() {
     sendMessage,
     sendWsEvent,
     setSelectedBlouIdUsername,
+    setIsInspectingChatProfile,
     setActiveCall,
     openDirectChat,
     incomingConnectionRequests,
@@ -82,37 +77,42 @@ export function ChatsSection() {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [multiSelectMode, setMultiSelectMode] = useState(false);
 
-  const [rightPanel, setRightPanel] = useState<'none' | 'info' | 'search' | 'ai'>('none');
+  const [rightPanel, setRightPanel] = useState<'none' | 'info' | 'search'>('none');
   const [inChatQuery, setInChatQuery] = useState('');
   const [inChatResults, setInChatResults] = useState<Message[]>([]);
   const [hasMoreOlder, setHasMoreOlder] = useState(false);
   const [downloadedAttachmentIds, setDownloadedAttachmentIds] = useState<Record<string, boolean>>({});
 
-  // Recording voice note
+  // Recording & preview voice note
   const [recording, setRecording] = useState(false);
+  const [uploadingVoice, setUploadingVoice] = useState(false);
+  const [uploadingMedia, setUploadingMedia] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
   const [recordSec, setRecordSec] = useState(0);
+  const [waveformLevels, setWaveformLevels] = useState<number[]>([30, 50, 70, 40, 60, 80, 50, 70, 40, 60, 50, 30]);
+  const [voicePreview, setVoicePreview] = useState<VoicePreviewData | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const recordTimerRef = useRef<number | null>(null);
+  const recordStartedAtRef = useRef<number>(0);
+  const recordingConvIdRef = useRef<string | null>(null);
+  const recordingCancelledRef = useRef<boolean>(false);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const animFrameRef = useRef<number | null>(null);
 
   // Camera capture
   const [showCamera, setShowCamera] = useState(false);
   const videoPreviewRef = useRef<HTMLVideoElement | null>(null);
   const cameraStreamRef = useRef<MediaStream | null>(null);
 
-  // BLOU AI state
-  const [aiConsent, setAiConsent] = useState(false);
-  const [aiTargetLang, setAiTargetLang] = useState('anglais');
-  const [showAiLangPicker, setShowAiLangPicker] = useState(false);
-  const [aiQuestion, setAiQuestion] = useState('');
-  const [aiLoading, setAiLoading] = useState(false);
-  const [aiOutput, setAiOutput] = useState<string | null>(null);
-  const [aiSuggestions, setAiSuggestions] = useState<string[]>([]);
-  const [aiError, setAiError] = useState<string | null>(null);
-  const [transcriptsByMsg, setTranscriptsByMsg] = useState<Record<string, string>>({});
-
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const typingTimeoutRef = useRef<number | null>(null);
+  const isTypingSentRef = useRef(false);
+  const lastTypingSentAtRef = useRef(0);
+  const lastTypingConvRef = useRef<string | null>(null);
   const lastAutoOpenedBlouIdRef = useRef<string>('');
 
   const activeConv = useMemo(
@@ -154,6 +154,29 @@ export function ChatsSection() {
     return [...base, ...queued];
   }, [activeConversationId, messagesByConv, outbox, user]);
 
+  const stopTypingNow = useCallback(
+    (convId?: string | null) => {
+      if (typingTimeoutRef.current) {
+        clearTimeout(typingTimeoutRef.current);
+        typingTimeoutRef.current = null;
+      }
+      const targetConv = convId ?? lastTypingConvRef.current;
+      if (isTypingSentRef.current && targetConv) {
+        sendWsEvent('typing:stop', { conversationId: targetConv });
+      }
+      isTypingSentRef.current = false;
+      lastTypingSentAtRef.current = 0;
+    },
+    [sendWsEvent]
+  );
+
+  const clearVoicePreview = useCallback(() => {
+    setVoicePreview((prev) => {
+      if (prev?.objectUrl) URL.revokeObjectURL(prev.objectUrl);
+      return null;
+    });
+  }, []);
+
   useEffect(() => {
     if (!activeConversationId) return;
     loadMessages(activeConversationId).then(setHasMoreOlder).catch(() => {});
@@ -162,115 +185,479 @@ export function ChatsSection() {
     setMultiSelectMode(false);
     setReplyTo(null);
     setEditingMsg(null);
-  }, [activeConversationId, loadMessages, markConversationRead]);
+    clearVoicePreview();
+    setVoiceError(null);
+    return () => {
+      stopTypingNow(activeConversationId);
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        recordingCancelledRef.current = true;
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+      clearVoicePreview();
+    };
+  }, [activeConversationId, loadMessages, markConversationRead, stopTypingNow, clearVoicePreview]);
+
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        stopTypingNow();
+      }
+    };
+    const handlePageLeave = () => {
+      stopTypingNow();
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', handlePageLeave);
+    window.addEventListener('beforeunload', handlePageLeave);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', handlePageLeave);
+      window.removeEventListener('beforeunload', handlePageLeave);
+      stopTypingNow();
+    };
+  }, [stopTypingNow]);
+
+  const activeTypingCount = activeConversationId ? (typingUsersByConv[activeConversationId] || []).length : 0;
+
+  useEffect(() => {
+    setIsInspectingChatProfile(Boolean(inspectedUser));
+    return () => {
+      setIsInspectingChatProfile(false);
+    };
+  }, [inspectedUser, setIsInspectingChatProfile]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeMessages.length, activeConversationId]);
+  }, [activeMessages.length, activeTypingCount, activeConversationId]);
+
+  useEffect(() => {
+    if (!activeConversationId) return;
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const onViewportResize = () => {
+      messagesEndRef.current?.scrollIntoView({ block: 'end' });
+    };
+    vv.addEventListener('resize', onViewportResize);
+    return () => {
+      vv.removeEventListener('resize', onViewportResize);
+    };
+  }, [activeConversationId]);
 
   const filteredConversations = conversations;
 
   const handleTyping = (val: string) => {
     setDraft(val);
-    if (!activeConversationId) return;
-    sendWsEvent('typing:start', { conversationId: activeConversationId });
+    if (!activeConversationId || editingMsg) {
+      if (isTypingSentRef.current) stopTypingNow(activeConversationId);
+      return;
+    }
+    if (!val.trim()) {
+      stopTypingNow(activeConversationId);
+      return;
+    }
+    const now = Date.now();
+    if (!isTypingSentRef.current || now - lastTypingSentAtRef.current >= 2000) {
+      sendWsEvent('typing:start', { conversationId: activeConversationId });
+      isTypingSentRef.current = true;
+      lastTypingSentAtRef.current = now;
+      lastTypingConvRef.current = activeConversationId;
+    }
     if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
     typingTimeoutRef.current = window.setTimeout(() => {
-      sendWsEvent('typing:stop', { conversationId: activeConversationId });
-    }, 1500);
+      stopTypingNow(activeConversationId);
+    }, 2600);
   };
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeConversationId || !draft.trim()) return;
 
+    setVoiceError(null);
     if (editingMsg) {
-      await apiFetch(`/api/messages/${editingMsg.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ content: draft.trim() }),
-      });
-      setEditingMsg(null);
-      setDraft('');
+      try {
+        await apiFetch(`/api/messages/${editingMsg.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ content: draft.trim() }),
+        });
+        setEditingMsg(null);
+        setDraft('');
+      } catch (err: any) {
+        setVoiceError(err?.message || 'Impossible de modifier le message.');
+      }
       return;
     }
 
     const text = draft.trim();
+    const replyTarget = replyTo?.id || null;
     setDraft('');
-    sendWsEvent('typing:stop', { conversationId: activeConversationId });
-    await sendMessage(activeConversationId, {
-      type: 'text',
-      content: text,
-      replyToId: replyTo?.id || null,
-    });
-    setReplyTo(null);
+    stopTypingNow(activeConversationId);
+    try {
+      await sendMessage(activeConversationId, {
+        type: 'text',
+        content: text,
+        replyToId: replyTarget,
+      });
+      setReplyTo(null);
+    } catch (err: any) {
+      setDraft((cur) => (cur ? cur : text));
+      setVoiceError(err?.message || "Impossible d'envoyer le message.");
+    }
   };
 
-  const handleFileAttachment = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file || !activeConversationId) return;
-
-    let uploadFileObj = file;
-    let msgType: Message['type'] = 'document';
-    if (file.type.startsWith('image/')) {
-      msgType = 'image';
-      if (settings?.blouConnectEnabled) {
-        uploadFileObj = await compressImageFile(file, settings.imageCompressionQuality);
+  const handleSelectedFile = async (file: File) => {
+    if (!file || !activeConversationId || uploadingMedia) return;
+    setVoiceError(null);
+    setUploadingMedia(true);
+    try {
+      let uploadFileObj = file;
+      let msgType: Message['type'] = 'document';
+      if (file.type.startsWith('image/')) {
+        msgType = 'image';
+        if (settings?.blouConnectEnabled) {
+          uploadFileObj = await compressImageFile(file, settings.imageCompressionQuality);
+        }
+      } else if (file.type.startsWith('video/')) {
+        msgType = 'video';
+      } else if (file.type.startsWith('audio/')) {
+        msgType = 'audio';
       }
-    } else if (file.type.startsWith('video/')) {
-      msgType = 'video';
-    } else if (file.type.startsWith('audio/')) {
-      msgType = 'audio';
+
+      const uploaded = await uploadMediaFile(uploadFileObj);
+      await sendMessage(activeConversationId, {
+        type: msgType,
+        content: msgType === 'document' ? uploaded.fileName : '',
+        replyToId: replyTo?.id || null,
+        attachments: [uploaded],
+      });
+      setReplyTo(null);
+    } catch (err: any) {
+      setVoiceError(err?.message || "Impossible d'envoyer le fichier.");
+    } finally {
+      setUploadingMedia(false);
+    }
+  };
+
+  const pickSupportedAudioFormat = (): { mimeType: string; ext: string; cleanMime: string } => {
+    const candidates: Array<{ mimeType: string; ext: string; cleanMime: string }> = [
+      { mimeType: 'audio/webm;codecs=opus', ext: 'webm', cleanMime: 'audio/webm' },
+      { mimeType: 'audio/webm', ext: 'webm', cleanMime: 'audio/webm' },
+      { mimeType: 'audio/mp4', ext: 'm4a', cleanMime: 'audio/mp4' },
+      { mimeType: 'audio/ogg;codecs=opus', ext: 'ogg', cleanMime: 'audio/ogg' },
+      { mimeType: 'audio/ogg', ext: 'ogg', cleanMime: 'audio/ogg' },
+    ];
+    if (typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function') {
+      for (const item of candidates) {
+        if (MediaRecorder.isTypeSupported(item.mimeType)) {
+          return item;
+        }
+      }
+    }
+    return { mimeType: '', ext: 'webm', cleanMime: 'audio/webm' };
+  };
+
+  const measureAudioBlobDuration = async (blob: Blob, fallbackSeconds: number): Promise<number> => {
+    // 1. Try decoding exact audio buffer duration via Web Audio API
+    try {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        try {
+          const arrayBuffer = await blob.arrayBuffer();
+          const decoded = await ctx.decodeAudioData(arrayBuffer);
+          if (Number.isFinite(decoded.duration) && decoded.duration > 0) {
+            return Math.max(1, Math.round(decoded.duration));
+          }
+        } finally {
+          ctx.close().catch(() => {});
+        }
+      }
+    } catch {
+      // Fallback below
     }
 
-    const uploaded = await uploadMediaFile(uploadFileObj);
-    await sendMessage(activeConversationId, {
-      type: msgType,
-      content: msgType === 'document' ? uploaded.fileName : '',
-      replyToId: replyTo?.id || null,
-      attachments: [uploaded],
-    });
-    setReplyTo(null);
+    // 2. Fallback to temporary <audio> element metadata
+    try {
+      const url = URL.createObjectURL(blob);
+      const probed = await new Promise<number>((resolve) => {
+        const audio = new Audio();
+        let settled = false;
+        const finish = (val: number) => {
+          if (settled) return;
+          settled = true;
+          URL.revokeObjectURL(url);
+          resolve(val);
+        };
+        const timer = window.setTimeout(() => finish(0), 1500);
+        audio.onloadedmetadata = () => {
+          if (Number.isFinite(audio.duration) && audio.duration > 0) {
+            clearTimeout(timer);
+            finish(audio.duration);
+          }
+        };
+        audio.onerror = () => {
+          clearTimeout(timer);
+          finish(0);
+        };
+        audio.src = url;
+      });
+      if (probed > 0) {
+        return Math.max(1, Math.round(probed));
+      }
+    } catch {
+      // Fallback below
+    }
+
+    return Math.max(1, Math.round(fallbackSeconds));
   };
 
+  useEffect(() => {
+    return () => {
+      if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        recordingCancelledRef.current = true;
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+      mediaStreamRef.current?.getTracks().forEach((tr) => tr.stop());
+      mediaStreamRef.current = null;
+      clearVoicePreview();
+    };
+  }, [clearVoicePreview]);
+
   const startVoiceRecording = async () => {
-    if (!activeConversationId) return;
+    if (!activeConversationId || recording || uploadingVoice) return;
+    setVoiceError(null);
+    clearVoicePreview();
+    recordingCancelledRef.current = false;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mr = new MediaRecorder(stream);
+      mediaStreamRef.current = stream;
+
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        try {
+          const ctx = new AudioCtx();
+          audioCtxRef.current = ctx;
+          const source = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 64;
+          source.connect(analyser);
+          analyserRef.current = analyser;
+          const dataArray = new Uint8Array(analyser.frequencyBinCount);
+          const updateWaveform = () => {
+            if (!analyserRef.current) return;
+            analyserRef.current.getByteFrequencyData(dataArray);
+            const levels: number[] = [];
+            const step = Math.floor(dataArray.length / 12) || 1;
+            for (let i = 0; i < 12; i++) {
+              let sum = 0;
+              for (let j = 0; j < step; j++) {
+                sum += dataArray[i * step + j] || 0;
+              }
+              const avg = sum / step;
+              const pct = Math.max(15, Math.min(95, Math.round((avg / 255) * 100)));
+              levels.push(pct);
+            }
+            setWaveformLevels(levels);
+            animFrameRef.current = requestAnimationFrame(updateWaveform);
+          };
+          updateWaveform();
+        } catch {
+          // ignore
+        }
+      }
+
+      const picked = pickSupportedAudioFormat();
+      const mr = picked.mimeType
+        ? new MediaRecorder(stream, { mimeType: picked.mimeType })
+        : new MediaRecorder(stream);
+
       mediaRecorderRef.current = mr;
       audioChunksRef.current = [];
+      recordingConvIdRef.current = activeConversationId;
+      recordStartedAtRef.current = Date.now();
       setRecordSec(0);
       setRecording(true);
 
-      recordTimerRef.current = window.setInterval(() => setRecordSec((s) => s + 1), 1000);
+      recordTimerRef.current = window.setInterval(() => {
+        const elapsed = Math.floor((Date.now() - recordStartedAtRef.current) / 1000);
+        setRecordSec(elapsed);
+      }, 250);
+
       mr.ondataavailable = (ev) => {
-        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
-      };
-      mr.onstop = async () => {
-        stream.getTracks().forEach((tr) => tr.stop());
-        if (recordTimerRef.current) clearInterval(recordTimerRef.current);
-        const blob = new Blob(audioChunksRef.current, { type: mr.mimeType || 'audio/webm' });
-        if (blob.size > 0 && activeConversationId) {
-          const file = new File([blob], `vocal-${Date.now()}.webm`, { type: blob.type });
-          const uploaded = await uploadMediaFile(file);
-          await sendMessage(activeConversationId, {
-            type: 'audio',
-            content: '',
-            attachments: [{ ...uploaded, durationSec: recordSec }],
-          });
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
         }
+      };
+
+      mr.onerror = () => {
+        if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+        if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+        animFrameRef.current = null;
+        if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+          audioCtxRef.current.close().catch(() => {});
+        }
+        audioCtxRef.current = null;
+        analyserRef.current = null;
+        stream.getTracks().forEach((tr) => tr.stop());
+        mediaStreamRef.current = null;
+        mediaRecorderRef.current = null;
+        audioChunksRef.current = [];
+        recordingCancelledRef.current = false;
         setRecording(false);
         setRecordSec(0);
+        setVoiceError("L'enregistrement vocal a été interrompu.");
       };
-      mr.start();
+
+      mr.onstop = async () => {
+        if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+        if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+        animFrameRef.current = null;
+        if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+          audioCtxRef.current.close().catch(() => {});
+        }
+        audioCtxRef.current = null;
+        analyserRef.current = null;
+
+        const wasCancelled = recordingCancelledRef.current;
+        recordingCancelledRef.current = false;
+        const targetConvId = recordingConvIdRef.current;
+        const elapsedSec = Math.max(1, Math.round((Date.now() - recordStartedAtRef.current) / 1000));
+        const chunks = [...audioChunksRef.current];
+        audioChunksRef.current = [];
+
+        // Release mic tracks cleanly only after MediaRecorder has flushed all chunks
+        stream.getTracks().forEach((tr) => tr.stop());
+        mediaStreamRef.current = null;
+        mediaRecorderRef.current = null;
+        setRecording(false);
+        setRecordSec(0);
+
+        if (wasCancelled || !targetConvId) {
+          return;
+        }
+
+        const actualMime = (mr.mimeType || picked.cleanMime || 'audio/webm').split(';')[0].trim();
+        const ext = actualMime.includes('mp4')
+          ? 'm4a'
+          : actualMime.includes('ogg')
+            ? 'ogg'
+            : picked.ext;
+        const blob = new Blob(chunks, { type: actualMime || 'audio/webm' });
+
+        if (blob.size > 0) {
+          const exactDuration = await measureAudioBlobDuration(blob, elapsedSec);
+          const objectUrl = URL.createObjectURL(blob);
+          setVoicePreview({
+            blob,
+            mimeType: actualMime || 'audio/webm',
+            ext,
+            durationSec: exactDuration,
+            objectUrl,
+          });
+        }
+      };
+
+      // Use 250ms timeslices so chunks are collected continuously without drops on long recordings
+      mr.start(250);
     } catch {
+      if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+      animFrameRef.current = null;
+      if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+        audioCtxRef.current.close().catch(() => {});
+      }
+      audioCtxRef.current = null;
+      analyserRef.current = null;
+      mediaStreamRef.current?.getTracks().forEach((tr) => tr.stop());
+      mediaStreamRef.current = null;
       setRecording(false);
+      setVoiceError("Impossible d'accéder au microphone.");
     }
   };
 
   const stopVoiceRecording = () => {
-    mediaRecorderRef.current?.stop();
+    const mr = mediaRecorderRef.current;
+    if (!mr || mr.state === 'inactive') return;
+    recordingCancelledRef.current = false;
+    try {
+      if (mr.state === 'recording' && typeof mr.requestData === 'function') {
+        mr.requestData();
+      }
+    } catch {
+      // ignore if requestData is unsupported in current browser state
+    }
+    mr.stop();
+  };
+
+  const cancelVoiceRecording = () => {
+    try {
+      navigator.vibrate?.([40, 30, 40]);
+    } catch {
+      // ignore
+    }
+    if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+    animFrameRef.current = null;
+    if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+      audioCtxRef.current.close().catch(() => {});
+    }
+    audioCtxRef.current = null;
+    analyserRef.current = null;
+    recordingCancelledRef.current = true;
+    const mr = mediaRecorderRef.current;
+    if (mr && mr.state !== 'inactive') {
+      try {
+        mr.stop();
+      } catch {
+        // fallback cleanup below
+      }
+    } else {
+      if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+      mediaStreamRef.current?.getTracks().forEach((tr) => tr.stop());
+      mediaStreamRef.current = null;
+      mediaRecorderRef.current = null;
+      audioChunksRef.current = [];
+      setRecording(false);
+      setRecordSec(0);
+    }
+  };
+
+  const sendVoicePreview = async () => {
+    if (!voicePreview || !activeConversationId || uploadingVoice) return;
+    const targetConvId = activeConversationId;
+    const preview = voicePreview;
+    setVoiceError(null);
+    setUploadingVoice(true);
+    try {
+      const file = new File([preview.blob], `vocal-${Date.now()}.${preview.ext}`, {
+        type: preview.mimeType || 'audio/webm',
+      });
+      const uploaded = await uploadMediaFile(file);
+      await sendMessage(targetConvId, {
+        type: 'audio',
+        content: '',
+        replyToId: replyTo?.id || null,
+        attachments: [
+          {
+            ...uploaded,
+            mimeType: uploaded.mimeType || preview.mimeType || 'audio/webm',
+            durationSec: preview.durationSec,
+          },
+        ],
+      });
+      clearVoicePreview();
+      setReplyTo(null);
+    } catch (err: any) {
+      setVoiceError(err?.message || "Impossible d'envoyer le message vocal.");
+    } finally {
+      setUploadingVoice(false);
+    }
   };
 
   const openCamera = async () => {
@@ -333,68 +720,6 @@ export function ChatsSection() {
     });
   };
 
-  const runAiTask = async (
-    action: 'translate' | 'proofread' | 'suggest_replies' | 'summarize' | 'explain' | 'search_info',
-    customContent?: string
-  ) => {
-    if (!aiConsent) {
-      setAiError('Veuillez cocher votre consentement explicite avant d’envoyer du contenu à BLOU AI.');
-      return;
-    }
-    setAiLoading(true);
-    setAiError(null);
-    setAiOutput(null);
-    setAiSuggestions([]);
-    try {
-      const convContext = activeMessages
-        .slice(-30)
-        .filter((m) => m.content)
-        .map((m) => `${m.senderName || 'Membre'}: ${m.content}`)
-        .join('\n');
-
-      const contentToSend = customContent || (action === 'proofread' ? draft : convContext);
-      const res = await apiFetch<{ result?: string; suggestions?: string[] }>('/api/ai/assist', {
-        method: 'POST',
-        body: JSON.stringify({
-          action,
-          content: contentToSend,
-          targetLanguage: aiTargetLang,
-          question: aiQuestion,
-          consentGranted: true,
-        }),
-      });
-      if (res.suggestions) setAiSuggestions(res.suggestions);
-      if (res.result) setAiOutput(res.result);
-    } catch (err: any) {
-      setAiError(err.message);
-    } finally {
-      setAiLoading(false);
-    }
-  };
-
-  const handleTranscribeVoice = async (msg: Message) => {
-    const att = msg.attachments[0];
-    if (!att) return;
-    setRightPanel('ai');
-    if (!aiConsent) {
-      setAiError('Cochez le consentement BLOU AI puis cliquez à nouveau sur Transcrire.');
-      return;
-    }
-    setAiLoading(true);
-    setAiError(null);
-    try {
-      const res = await apiFetch<{ transcript: string }>('/api/ai/transcribe', {
-        method: 'POST',
-        body: JSON.stringify({ fileUrl: att.url, mimeType: att.mimeType, consentGranted: true }),
-      });
-      setTranscriptsByMsg((prev) => ({ ...prev, [msg.id]: res.transcript }));
-    } catch (err: any) {
-      setAiError(err.message);
-    } finally {
-      setAiLoading(false);
-    }
-  };
-
   const handleBulkDelete = async () => {
     for (const id of selectedIds) {
       await apiFetch(`/api/messages/${id}?scope=me`, { method: 'DELETE' }).catch(() => {});
@@ -415,7 +740,28 @@ export function ChatsSection() {
   };
 
   const activePinned = activeConversationId ? pinnedByConv[activeConversationId] || [] : [];
-  const typingUsers = activeConversationId ? typingUsersByConv[activeConversationId] || [] : [];
+  const typingUsers = useMemo(() => {
+    if (!activeConversationId) return [];
+    return (typingUsersByConv[activeConversationId] || []).filter((id) => id !== user?.id);
+  }, [activeConversationId, typingUsersByConv, user?.id]);
+
+  const typingAuthorNames = useMemo(() => {
+    if (!activeConv || typingUsers.length === 0) return [];
+    return typingUsers
+      .map((typerId) => activeConv.members.find((m) => m.userId === typerId)?.profile.firstName || '')
+      .filter(Boolean);
+  }, [activeConv, typingUsers]);
+
+  const headerTypingLabel = useMemo(() => {
+    if (typingUsers.length === 0) return '';
+    if (activeConv?.type === 'direct' || typingAuthorNames.length === 0) {
+      return t.chats.typing;
+    }
+    if (typingAuthorNames.length === 1) {
+      return `${typingAuthorNames[0]} ${t.chats.typing}`;
+    }
+    return `${typingAuthorNames.slice(0, 2).join(', ')} · ${t.chats.typing}`;
+  }, [activeConv?.type, typingAuthorNames, typingUsers.length, t.chats.typing]);
 
   useEffect(() => {
     const trimmed = convSearch.trim();
@@ -511,28 +857,6 @@ export function ChatsSection() {
       setReqActionId(null);
     }
   };
-
-  if (showAiLangPicker) {
-    return (
-      <OptionPickerPage
-        title="Langue de traduction"
-        subtitle="BLOU AI · Traduction de conversation"
-        selectedValue={aiTargetLang}
-        options={[
-          { value: 'français', label: 'Français', description: 'Traduire les messages vers le français', meta: 'FR', icon: Globe },
-          { value: 'anglais', label: 'Anglais', description: 'Traduire les messages vers l’anglais', meta: 'EN', icon: Globe },
-          { value: 'espagnol', label: 'Espagnol', description: 'Traduire les messages vers l’espagnol', meta: 'ES', icon: Globe },
-          { value: 'portugais', label: 'Portugais', description: 'Traduire les messages vers le portugais', meta: 'PT', icon: Globe },
-          { value: 'swahili', label: 'Swahili', description: 'Traduire les messages vers le kiswahili', meta: 'SW', icon: Globe },
-        ]}
-        onSelect={(nextLang) => {
-          setAiTargetLang(nextLang);
-          setShowAiLangPicker(false);
-        }}
-        onBack={() => setShowAiLangPicker(false)}
-      />
-    );
-  }
 
   const isSearchActive = convSearch.trim().length > 0;
 
@@ -785,16 +1109,22 @@ export function ChatsSection() {
                           </span>
                         </div>
                         <div className="flex items-center justify-between gap-2 mt-0.5">
-                          <p className="text-xs text-[#8A8A8A] truncate">
-                            {conv.lastMessage?.isDeletedForAll
-                              ? 'Message supprimé'
-                              : conv.lastMessage?.content ||
-                                (conv.lastMessage?.type === 'audio'
-                                  ? 'Message vocal'
-                                  : conv.lastMessage?.attachments?.length
-                                    ? 'Média'
-                                    : 'Démarrer la discussion')}
-                          </p>
+                          {(typingUsersByConv[conv.id]?.filter((id) => id !== user?.id).length || 0) > 0 ? (
+                            <p className="text-xs font-medium text-[#080808] dark:text-white truncate">
+                              {t.chats.typing}
+                            </p>
+                          ) : (
+                            <p className="text-xs text-[#8A8A8A] truncate">
+                              {conv.lastMessage?.isDeletedForAll
+                                ? 'Message supprimé'
+                                : conv.lastMessage?.content ||
+                                  (conv.lastMessage?.type === 'audio'
+                                    ? 'Message vocal'
+                                    : conv.lastMessage?.attachments?.length
+                                      ? 'Média'
+                                      : 'Démarrer la discussion')}
+                            </p>
+                          )}
                           {conv.unreadCount > 0 && (
                             <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#080808] dark:bg-white text-white dark:text-[#080808] text-[10px] font-mono-tabular font-semibold flex items-center justify-center shrink-0">
                               {conv.unreadCount > 99 ? '99+' : conv.unreadCount}
@@ -815,7 +1145,7 @@ export function ChatsSection() {
       <section
         className={`${
           activeConversationId || inspectedUser ? 'flex' : 'hidden md:flex'
-        } flex-1 min-w-0 flex-col bg-white dark:bg-[#080808]`}
+        } flex-1 min-w-0 min-h-0 flex-col bg-white dark:bg-[#080808]`}
       >
         {inspectedUser ? (
           <IntegratedUserProfile
@@ -840,14 +1170,26 @@ export function ChatsSection() {
         ) : (
           <>
             {/* Fixed Conversation Top Bar */}
-            <div className="shrink-0 h-14 px-3 md:px-4 border-b border-[#EAEAEA] dark:border-[#242424] flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5 min-w-0">
+            <div
+              className={`shrink-0 ${
+                activeConv.type === 'direct' ? 'pt-safe' : ''
+              } px-2.5 sm:px-4 border-b border-[#EAEAEA] dark:border-[#242424] bg-white dark:bg-[#080808] flex items-center justify-between gap-2`}
+            >
+              <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0 h-14">
                 <button
                   type="button"
-                  onClick={() => setActiveConversationId(null)}
-                  className="md:hidden min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg hover:bg-[#F5F5F5] dark:hover:bg-[#141414]"
+                  onClick={() => {
+                    setRightPanel('none');
+                    setMultiSelectMode(false);
+                    setSelectedIds([]);
+                    setActiveConversationId(null);
+                  }}
+                  aria-label="Retour aux discussions"
+                  className={`${
+                    activeConv.type === 'direct' ? 'flex' : 'md:hidden flex'
+                  } min-w-[44px] min-h-[44px] -ml-1 items-center justify-center rounded-full hover:bg-[#F5F5F5] dark:hover:bg-[#141414] shrink-0`}
                 >
-                  <ArrowLeft className="w-4 h-4" />
+                  <ArrowLeft className="w-5 h-5" />
                 </button>
 
                 <button
@@ -856,7 +1198,7 @@ export function ChatsSection() {
                   className="flex items-center gap-2.5 min-w-0 text-left"
                 >
                   <Avatar
-                    src={activeConv.avatarUrl || activePeer?.avatarUrl}
+                    src={activePeer?.avatarUrl || activeConv.avatarUrl}
                     name={activeConv.title || (activePeer ? `${activePeer.firstName} ${activePeer.lastName}` : 'Chat')}
                     size="sm"
                     isOnline={activePeer?.isOnline}
@@ -865,9 +1207,15 @@ export function ChatsSection() {
                     <p className="text-sm font-semibold truncate">
                       {activeConv.title || (activePeer ? `${activePeer.firstName} ${activePeer.lastName}` : 'Discussion')}
                     </p>
-                    <p className="text-[11px] text-[#8A8A8A] truncate">
+                    <p
+                      className={`text-[11px] truncate ${
+                        typingUsers.length > 0
+                          ? 'font-medium text-[#080808] dark:text-white'
+                          : 'text-[#8A8A8A]'
+                      }`}
+                    >
                       {typingUsers.length > 0
-                        ? t.chats.typing
+                        ? headerTypingLabel
                         : activePeer
                           ? activePeer.isOnline
                             ? t.chats.online
@@ -904,16 +1252,6 @@ export function ChatsSection() {
                   className="min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg hover:bg-[#F5F5F5] dark:hover:bg-[#141414]"
                 >
                   <Search className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRightPanel(rightPanel === 'ai' ? 'none' : 'ai')}
-                  title={t.chats.blouAi}
-                  className={`min-w-[38px] min-h-[38px] flex items-center justify-center rounded-lg ${
-                    rightPanel === 'ai' ? 'bg-[#080808] text-white dark:bg-white dark:text-[#080808]' : 'hover:bg-[#F5F5F5] dark:hover:bg-[#141414]'
-                  }`}
-                >
-                  <Sparkles className="w-4 h-4" />
                 </button>
                 <button
                   type="button"
@@ -966,7 +1304,7 @@ export function ChatsSection() {
             )}
 
             {/* Scrollable Messages Area */}
-            <div className="flex-1 overflow-y-auto px-3 md:px-5 py-4 space-y-3">
+            <div className="flex-1 min-h-0 overflow-y-auto px-3 md:px-5 py-4 space-y-3">
               {hasMoreOlder && activeMessages.length > 0 && (
                 <div className="text-center">
                   <button
@@ -979,12 +1317,37 @@ export function ChatsSection() {
                 </div>
               )}
 
-              {activeMessages.length === 0 ? (
+              {activeMessages.length === 0 && typingUsers.length === 0 ? (
                 <p className="text-center text-xs text-[#8A8A8A] py-12">{t.chats.noMessages}</p>
               ) : (
                 activeMessages.map((msg) => {
                   const isMine = msg.senderId === user?.id;
                   const isSelected = selectedIds.includes(msg.id);
+                  const isVoiceBubble =
+                    !msg.isDeletedForAll &&
+                    (msg.type === 'audio' ||
+                      msg.attachments.some((a) => a.mimeType.startsWith('audio/')));
+                  const senderMember = activeConv.members.find((m) => m.userId === msg.senderId);
+                  const voiceSenderName = isMine
+                    ? `${user?.firstName ?? ''} ${user?.lastName ?? ''}`.trim() || 'Vous'
+                    : msg.senderName ||
+                      `${senderMember?.profile.firstName ?? ''} ${senderMember?.profile.lastName ?? ''}`.trim() ||
+                      'Contact';
+                  const voiceSenderAvatar = isMine
+                    ? user?.avatarUrl || msg.senderAvatar || null
+                    : msg.senderAvatar || senderMember?.profile.avatarUrl || null;
+
+                  const bubbleClassName = isVoiceBubble
+                    ? `max-w-[88%] sm:max-w-[76%] rounded-xl px-2.5 py-2 text-sm space-y-1.5 ${
+                        isMine
+                          ? 'bg-[#080808] text-white border border-transparent dark:border-[#2C2C2C] rounded-br-sm'
+                          : 'bg-[#F5F5F5] dark:bg-[#161616] text-[#080808] dark:text-white border border-[#EAEAEA] dark:border-[#262626] rounded-bl-sm'
+                      }`
+                    : `max-w-[82%] sm:max-w-[70%] rounded-2xl px-3.5 py-2.5 text-sm space-y-1.5 ${
+                        isMine
+                          ? 'bg-[#080808] dark:bg-white text-white dark:text-[#080808] rounded-br-sm'
+                          : 'bg-[#F5F5F5] dark:bg-[#161616] text-[#080808] dark:text-white border border-[#EAEAEA] dark:border-[#242424] rounded-bl-sm'
+                      }`;
 
                   return (
                     <div
@@ -1003,19 +1366,19 @@ export function ChatsSection() {
                         <span className="text-[11px] text-[#8A8A8A] mb-0.5 px-1">{msg.senderName}</span>
                       )}
 
-                      <div
-                        className={`max-w-[82%] sm:max-w-[70%] rounded-2xl px-3.5 py-2.5 text-sm space-y-1.5 ${
-                          isMine
-                            ? 'bg-[#080808] dark:bg-white text-white dark:text-[#080808] rounded-br-sm'
-                            : 'bg-[#F5F5F5] dark:bg-[#161616] text-[#080808] dark:text-white border border-[#EAEAEA] dark:border-[#242424] rounded-bl-sm'
-                        }`}
-                      >
+                      <div className={bubbleClassName}>
                         {msg.forwardedFromId && (
                           <p className="text-[10px] opacity-70 italic">Transféré</p>
                         )}
 
                         {msg.replyPreview && (
-                          <div className="px-2.5 py-1.5 rounded-lg bg-black/10 dark:bg-white/10 text-xs">
+                          <div
+                            className={`px-2.5 py-1.5 rounded-lg text-xs ${
+                              isVoiceBubble && isMine
+                                ? 'bg-white/15'
+                                : 'bg-black/10 dark:bg-white/10'
+                            }`}
+                          >
                             <p className="font-semibold text-[11px]">{msg.replyPreview.senderName}</p>
                             <p className="truncate opacity-80">{msg.replyPreview.content || msg.replyPreview.type}</p>
                           </div>
@@ -1064,20 +1427,15 @@ export function ChatsSection() {
                               }
                               if (att.mimeType.startsWith('audio/')) {
                                 return (
-                                  <div key={att.id} className="space-y-1.5">
-                                    <audio src={att.url} controls className="max-w-[240px] h-9" />
-                                    <button
-                                      type="button"
-                                      onClick={() => handleTranscribeVoice(msg)}
-                                      className="text-[11px] underline opacity-80 block"
-                                    >
-                                      Transcrire avec BLOU AI
-                                    </button>
-                                    {transcriptsByMsg[msg.id] && (
-                                      <p className="text-xs opacity-90 pt-1 border-t border-current/15">
-                                        {transcriptsByMsg[msg.id]}
-                                      </p>
-                                    )}
+                                  <div key={att.url || att.id}>
+                                    <VoiceMessagePlayer
+                                      id={`${msg.id}-${att.id}`}
+                                      src={att.url}
+                                      durationSec={att.durationSec}
+                                      isMine={isMine}
+                                      senderName={voiceSenderName}
+                                      senderAvatar={voiceSenderAvatar}
+                                    />
                                   </div>
                                 );
                               }
@@ -1246,6 +1604,35 @@ export function ChatsSection() {
                   );
                 })
               )}
+              {typingUsers.length > 0 && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  aria-label={headerTypingLabel}
+                  className="flex flex-col items-start"
+                >
+                  {activeConv.type !== 'direct' && typingAuthorNames.length > 0 && (
+                    <span className="text-[11px] text-[#8A8A8A] mb-0.5 px-1">
+                      {typingAuthorNames.join(', ')}
+                    </span>
+                  )}
+                  <div className="inline-flex items-center gap-1.5 px-3.5 py-3 rounded-2xl rounded-bl-sm bg-[#F5F5F5] dark:bg-[#161616] border border-[#EAEAEA] dark:border-[#242424]">
+                    <span className="sr-only">{headerTypingLabel}</span>
+                    <span
+                      aria-hidden="true"
+                      className="w-1.5 h-1.5 rounded-full bg-[#080808] dark:bg-white blou-typing-dot blou-typing-dot-1"
+                    />
+                    <span
+                      aria-hidden="true"
+                      className="w-1.5 h-1.5 rounded-full bg-[#080808] dark:bg-white blou-typing-dot blou-typing-dot-2"
+                    />
+                    <span
+                      aria-hidden="true"
+                      className="w-1.5 h-1.5 rounded-full bg-[#080808] dark:bg-white blou-typing-dot blou-typing-dot-3"
+                    />
+                  </div>
+                </div>
+              )}
               <div ref={messagesEndRef} />
             </div>
 
@@ -1273,79 +1660,70 @@ export function ChatsSection() {
               </div>
             )}
 
-            {/* Fixed Bottom Composer */}
-            <form
+            {/* Voice / Media Error Banner */}
+            {voiceError && (
+              <div
+                role="alert"
+                className="shrink-0 px-4 py-1.5 border-t border-[#EAEAEA] dark:border-[#242424] bg-[#FAFAFA] dark:bg-[#111111] flex items-center justify-between text-xs"
+              >
+                <span className="text-red-600 dark:text-red-400 truncate">{voiceError}</span>
+                <button
+                  type="button"
+                  onClick={() => setVoiceError(null)}
+                  aria-label="Fermer"
+                  className="p-1.5 text-[#8A8A8A] hover:text-[#080808] dark:hover:text-white shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {/* Fixed Bottom Modern Composer */}
+            <ChatComposer
+              draft={draft}
+              placeholder={t.chats.typeMessage}
+              sendLabel={t.chats.send}
+              isDirectChat={activeConv.type === 'direct'}
+              recording={recording}
+              recordSec={recordSec}
+              waveformLevels={waveformLevels}
+              voicePreview={voicePreview}
+              uploadingVoice={uploadingVoice}
+              uploadingMedia={uploadingMedia}
+              textareaRef={composerTextareaRef}
+              onDraftChange={handleTyping}
+              onInputFocus={() => {
+                window.setTimeout(() => {
+                  messagesEndRef.current?.scrollIntoView({ block: 'end' });
+                }, 150);
+              }}
+              onInputBlur={() => {
+                if (!activeConversationId || !isTypingSentRef.current) return;
+                if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+                typingTimeoutRef.current = window.setTimeout(() => {
+                  stopTypingNow(activeConversationId);
+                }, 1200);
+              }}
               onSubmit={handleSend}
-              className="shrink-0 p-2.5 md:p-3 border-t border-[#EAEAEA] dark:border-[#242424] bg-white dark:bg-[#080808] flex items-center gap-1.5"
-            >
-              <label className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg hover:bg-[#F5F5F5] dark:hover:bg-[#141414] cursor-pointer text-[#8A8A8A]">
-                <Paperclip className="w-4 h-4" />
-                <input
-                  type="file"
-                  accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.txt"
-                  onChange={handleFileAttachment}
-                  className="hidden"
-                />
-              </label>
-
-              <button
-                type="button"
-                onClick={openCamera}
-                aria-label="Caméra"
-                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg hover:bg-[#F5F5F5] dark:hover:bg-[#141414] text-[#8A8A8A]"
-              >
-                <Camera className="w-4 h-4" />
-              </button>
-
-              {recording ? (
-                <button
-                  type="button"
-                  onClick={stopVoiceRecording}
-                  className="px-3 h-10 rounded-lg bg-red-600 text-white text-xs font-mono-tabular inline-flex items-center gap-1.5 shrink-0"
-                >
-                  <Square className="w-3.5 h-3.5 fill-current" />
-                  <span>{recordSec}s</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={startVoiceRecording}
-                  aria-label="Microphone"
-                  className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg hover:bg-[#F5F5F5] dark:hover:bg-[#141414] text-[#8A8A8A]"
-                >
-                  <Mic className="w-4 h-4" />
-                </button>
-              )}
-
-              <input
-                type="text"
-                value={draft}
-                onChange={(e) => handleTyping(e.target.value)}
-                placeholder={t.chats.typeMessage}
-                className="flex-1 min-w-0 px-3.5 py-2.5 text-sm rounded-xl bg-[#F5F5F5] dark:bg-[#141414] border border-[#EAEAEA] dark:border-[#242424] outline-none focus:border-[#080808] dark:focus:border-white"
-              />
-
-              <button
-                type="submit"
-                disabled={!draft.trim()}
-                aria-label={t.chats.send}
-                className="min-w-[42px] min-h-[42px] px-3 rounded-xl bg-[#080808] dark:bg-white text-white dark:text-[#080808] flex items-center justify-center disabled:opacity-40"
-              >
-                <Send className="w-4 h-4" />
-              </button>
-            </form>
+              onSelectFile={handleSelectedFile}
+              onOpenCamera={openCamera}
+              onStartRecording={startVoiceRecording}
+              onStopRecording={stopVoiceRecording}
+              onCancelRecording={cancelVoiceRecording}
+              onSendVoicePreview={sendVoicePreview}
+              onCancelVoicePreview={clearVoicePreview}
+            />
           </>
         )}
       </section>
 
-      {/* RIGHT OPTIONAL PANEL (Search / Info / BLOU AI) */}
+      {/* RIGHT OPTIONAL PANEL (Search / Info) */}
       {activeConv && !inspectedUser && rightPanel !== 'none' && (
-        <aside className="fixed inset-0 md:static z-40 md:w-80 lg:w-96 shrink-0 border-l border-[#EAEAEA] dark:border-[#242424] bg-white dark:bg-[#0B0B0B] flex flex-col">
+        <aside className="fixed inset-0 md:static z-40 md:w-80 lg:w-96 shrink-0 pt-safe pb-safe md:pt-0 md:pb-0 border-l border-[#EAEAEA] dark:border-[#242424] bg-white dark:bg-[#0B0B0B] flex flex-col">
           <div className="shrink-0 h-14 px-4 border-b border-[#EAEAEA] dark:border-[#242424] flex items-center justify-between">
             <span className="text-sm font-semibold">
               {rightPanel === 'search' && t.chats.searchInChat}
               {rightPanel === 'info' && 'Détails de la discussion'}
-              {rightPanel === 'ai' && t.chats.blouAi}
             </span>
             <button type="button" onClick={() => setRightPanel('none')} className="p-1.5 rounded-lg">
               <X className="w-4 h-4" />
@@ -1418,138 +1796,6 @@ export function ChatsSection() {
                       ))
                   )}
                 </div>
-              </div>
-            )}
-
-            {rightPanel === 'ai' && (
-              <div className="space-y-4">
-                <div className="p-3 rounded-xl bg-[#F5F5F5] dark:bg-[#141414] border border-[#EAEAEA] dark:border-[#242424] space-y-2">
-                  <p className="text-xs leading-relaxed">
-                    BLOU AI est facultatif. Aucune conversation privée n’est transmise automatiquement sans votre consentement explicite.
-                  </p>
-                  <label className="flex items-start gap-2 text-xs font-medium cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={aiConsent}
-                      onChange={(e) => setAiConsent(e.target.checked)}
-                      className="mt-0.5 accent-[#080808] dark:accent-white"
-                    />
-                    <span>J’autorise l’envoi ponctuel des messages sélectionnés à BLOU AI.</span>
-                  </label>
-                </div>
-
-                <div className="space-y-2">
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setShowAiLangPicker(true)}
-                      className="flex-1 min-h-[38px] px-2.5 py-2 text-xs rounded-lg bg-[#F5F5F5] dark:bg-[#141414] border border-[#EAEAEA] dark:border-[#242424] flex items-center justify-between gap-1.5 text-left hover:border-[#080808] dark:hover:border-white transition-colors"
-                    >
-                      <span className="truncate font-medium">
-                        Traduire en{' '}
-                        {aiTargetLang.charAt(0).toUpperCase() + aiTargetLang.slice(1)}
-                      </span>
-                      <ChevronRight className="w-3.5 h-3.5 text-[#8A8A8A] shrink-0" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={aiLoading}
-                      onClick={() => {
-                        const last = [...activeMessages].reverse().find((m) => m.content);
-                        if (last) runAiTask('translate', last.content);
-                      }}
-                      className="px-3 py-2 rounded-lg bg-[#080808] dark:bg-white text-white dark:text-[#080808] text-xs font-semibold"
-                    >
-                      Traduire
-                    </button>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      disabled={aiLoading}
-                      onClick={() => runAiTask('summarize')}
-                      className="px-3 py-2 rounded-lg border border-[#EAEAEA] dark:border-[#242424] text-xs font-medium hover:bg-[#F5F5F5] dark:hover:bg-[#141414]"
-                    >
-                      Résumer
-                    </button>
-                    <button
-                      type="button"
-                      disabled={aiLoading}
-                      onClick={() => runAiTask('suggest_replies')}
-                      className="px-3 py-2 rounded-lg border border-[#EAEAEA] dark:border-[#242424] text-xs font-medium hover:bg-[#F5F5F5] dark:hover:bg-[#141414]"
-                    >
-                      Proposer réponses
-                    </button>
-                    <button
-                      type="button"
-                      disabled={aiLoading || !draft.trim()}
-                      onClick={() => runAiTask('proofread')}
-                      className="px-3 py-2 rounded-lg border border-[#EAEAEA] dark:border-[#242424] text-xs font-medium hover:bg-[#F5F5F5] dark:hover:bg-[#141414] disabled:opacity-40"
-                    >
-                      Corriger brouillon
-                    </button>
-                    <button
-                      type="button"
-                      disabled={aiLoading}
-                      onClick={() => {
-                        const last = [...activeMessages].reverse().find((m) => m.content);
-                        if (last) runAiTask('explain', last.content);
-                      }}
-                      className="px-3 py-2 rounded-lg border border-[#EAEAEA] dark:border-[#242424] text-xs font-medium hover:bg-[#F5F5F5] dark:hover:bg-[#141414]"
-                    >
-                      Expliquer dernier
-                    </button>
-                  </div>
-
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      if (aiQuestion.trim()) runAiTask('search_info');
-                    }}
-                    className="flex gap-2 pt-1"
-                  >
-                    <input
-                      type="text"
-                      value={aiQuestion}
-                      onChange={(e) => setAiQuestion(e.target.value)}
-                      placeholder="Retrouver une info dans ce chat..."
-                      className="flex-1 px-3 py-2 text-xs rounded-lg bg-[#F5F5F5] dark:bg-[#141414] border border-[#EAEAEA] dark:border-[#242424]"
-                    />
-                    <button type="submit" className="px-3 py-2 rounded-lg bg-[#080808] dark:bg-white text-white dark:text-[#080808] text-xs font-semibold">
-                      OK
-                    </button>
-                  </form>
-                </div>
-
-                {aiLoading && <p className="text-xs text-[#8A8A8A]">{t.common.loading}</p>}
-                {aiError && <p className="text-xs text-red-600">{aiError}</p>}
-                {aiOutput && (
-                  <div className="p-3 rounded-xl bg-[#F5F5F5] dark:bg-[#141414] border border-[#EAEAEA] dark:border-[#242424] text-xs whitespace-pre-wrap leading-relaxed">
-                    {aiOutput}
-                    <button
-                      type="button"
-                      onClick={() => setDraft(aiOutput)}
-                      className="block mt-2 underline font-medium"
-                    >
-                      Utiliser dans le champ de message
-                    </button>
-                  </div>
-                )}
-                {aiSuggestions.length > 0 && (
-                  <div className="space-y-1.5">
-                    {aiSuggestions.map((s, idx) => (
-                      <button
-                        key={idx}
-                        type="button"
-                        onClick={() => setDraft(s)}
-                        className="w-full text-left p-2.5 rounded-lg border border-[#EAEAEA] dark:border-[#242424] text-xs hover:bg-[#F5F5F5] dark:hover:bg-[#141414]"
-                      >
-                        {s}
-                      </button>
-                    ))}
-                  </div>
-                )}
               </div>
             )}
           </div>

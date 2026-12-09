@@ -1,5 +1,5 @@
 import { Bell, MessageCircle, Orbit, Radio, User, WifiOff } from 'lucide-react';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useBlou } from '../context/BlouContext';
 import { apiFetch } from '../services/api';
 import type { NavSection } from '../types/blou';
@@ -13,16 +13,51 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     setActiveSection,
     connectionState,
     conversations,
+    activeConversationId,
     notifications,
     refreshNotifications,
     outbox,
     setActiveConversationId,
     setPendingLiveId,
     setSelectedBlouIdUsername,
+    isInspectingChatProfile,
     refreshConnectionRequests,
   } = useBlou();
 
   const [showNotifPanel, setShowNotifPanel] = useState(false);
+
+  const activeConversation = conversations.find((c) => c.id === activeConversationId) || null;
+  const isImmersivePrivateChat =
+    activeSection === 'chats' &&
+    Boolean(activeConversationId) &&
+    !isInspectingChatProfile &&
+    (!activeConversation || activeConversation.type === 'direct');
+
+  useEffect(() => {
+    const syncViewportHeight = () => {
+      const vv = window.visualViewport;
+      if (vv) {
+        document.documentElement.style.setProperty('--app-viewport-height', `${Math.round(vv.height)}px`);
+        if (vv.offsetTop > 0) {
+          window.scrollTo(0, 0);
+        }
+      } else {
+        document.documentElement.style.setProperty('--app-viewport-height', `${window.innerHeight}px`);
+      }
+    };
+
+    syncViewportHeight();
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', syncViewportHeight);
+    vv?.addEventListener('scroll', syncViewportHeight);
+    window.addEventListener('resize', syncViewportHeight);
+    return () => {
+      vv?.removeEventListener('resize', syncViewportHeight);
+      vv?.removeEventListener('scroll', syncViewportHeight);
+      window.removeEventListener('resize', syncViewportHeight);
+      document.documentElement.style.removeProperty('--app-viewport-height');
+    };
+  }, []);
 
   const unreadChatsCount = conversations.reduce((acc, c) => acc + (c.unreadCount || 0), 0);
   const unreadNotifsCount = notifications.filter((n) => !n.isRead).length;
@@ -44,9 +79,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   };
 
   return (
-    <div className="h-dvh w-full flex flex-col bg-white dark:bg-[#080808] text-[#080808] dark:text-white overflow-hidden">
-      {/* FIXED TOP HEADER — BLOU centered in black Billabong-style script */}
-      <header className="shrink-0 h-13 pt-safe px-3 md:px-5 border-b border-[#EAEAEA] dark:border-[#242424] bg-white dark:bg-[#080808] z-30 grid grid-cols-3 items-center">
+    <div className="h-[var(--app-viewport-height,100dvh)] w-full flex flex-col bg-white dark:bg-[#080808] text-[#080808] dark:text-white overflow-hidden">
+      {/* FIXED TOP HEADER — hidden in immersive private chat */}
+      {!isImmersivePrivateChat && (
+        <header className="shrink-0 h-13 pt-safe px-3 md:px-5 border-b border-[#EAEAEA] dark:border-[#242424] bg-white dark:bg-[#080808] z-30 grid grid-cols-3 items-center">
         <div className="flex items-center gap-2 min-w-0">
           {connectionState !== 'online' && (
             <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-600 dark:text-amber-400 truncate">
@@ -69,7 +105,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </span>
         </div>
 
-        <div className="flex items-center justify-end gap-1">
+        <div className="flex items-center justify-end gap-1.5">
           <div className="relative">
             <button
               type="button"
@@ -136,8 +172,37 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </div>
             )}
           </div>
+
+          {user && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowNotifPanel(false);
+                setActiveSection('profile');
+              }}
+              aria-label={t.nav.profile}
+              title={`${user.firstName} ${user.lastName}`}
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-full hover:bg-[#F5F5F5] dark:hover:bg-[#141414] transition-colors shrink-0"
+            >
+              <span
+                className={`inline-flex rounded-full transition-shadow ${
+                  activeSection === 'profile'
+                    ? 'ring-2 ring-[#080808] dark:ring-white ring-offset-1 ring-offset-white dark:ring-offset-[#080808]'
+                    : ''
+                }`}
+              >
+                <Avatar
+                  src={user.avatarUrl}
+                  name={`${user.firstName} ${user.lastName}`}
+                  size="xs"
+                  isOnline={connectionState === 'online'}
+                />
+              </span>
+            </button>
+          )}
         </div>
-      </header>
+        </header>
+      )}
 
       {/* BODY: Desktop Fixed Left Sidebar + Independent Scrollable Content Area */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
@@ -201,8 +266,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </main>
       </div>
 
-      {/* MOBILE FIXED BOTTOM BAR (never rendered on desktop) */}
-      <nav className="md:hidden shrink-0 border-t border-[#EAEAEA] dark:border-[#242424] bg-white dark:bg-[#080808] pb-safe z-30">
+      {/* MOBILE FIXED BOTTOM BAR (hidden on desktop and hidden in immersive private chat) */}
+      {!isImmersivePrivateChat && (
+        <nav className="md:hidden shrink-0 border-t border-[#EAEAEA] dark:border-[#242424] bg-white dark:bg-[#080808] pb-safe z-30">
         <div className="grid grid-cols-4 h-14">
           {navItems.map((item) => {
             const Icon = item.icon;
@@ -238,7 +304,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             );
           })}
         </div>
-      </nav>
+        </nav>
+      )}
     </div>
   );
 }

@@ -7,6 +7,55 @@ export interface AuthRequest extends Request {
   deviceId?: string;
 }
 
+export const SPECIAL_SYMBOLS_LIST = ['@', '#', '$', '%', '&', '!', '*', '?', '_', '-'];
+export const SPECIAL_SYMBOLS_REGEX = /[@#$%&!*?_\-]/;
+
+export interface PasswordValidationResult {
+  isValid: boolean;
+  hasMinLength: boolean;
+  hasUppercase: boolean;
+  hasLowercase: boolean;
+  hasNumber: boolean;
+  hasSpecial: boolean;
+  error?: string;
+}
+
+export function validatePasswordRequirements(password: unknown): PasswordValidationResult {
+  const p = typeof password === 'string' ? password : '';
+  const hasMinLength = p.length >= 8;
+  const hasUppercase = /[A-Z]/.test(p);
+  const hasLowercase = /[a-z]/.test(p);
+  const hasNumber = /[0-9]/.test(p);
+  const hasSpecial = SPECIAL_SYMBOLS_REGEX.test(p);
+
+  const isValid = hasMinLength && hasUppercase && hasLowercase && hasNumber && hasSpecial;
+
+  let error: string | undefined;
+  if (!p) {
+    error = 'Le mot de passe est obligatoire.';
+  } else if (!hasMinLength) {
+    error = 'Le mot de passe doit contenir au moins 8 caractères.';
+  } else if (!hasUppercase) {
+    error = 'Le mot de passe doit contenir au moins une lettre majuscule (A-Z).';
+  } else if (!hasLowercase) {
+    error = 'Le mot de passe doit contenir au moins une lettre minuscule (a-z).';
+  } else if (!hasNumber) {
+    error = 'Le mot de passe doit contenir au moins un chiffre (0-9).';
+  } else if (!hasSpecial) {
+    error = 'Le mot de passe doit obligatoirement contenir au moins un symbole spécial parmi : @ # $ % & ! * ? _ -';
+  }
+
+  return {
+    isValid,
+    hasMinLength,
+    hasUppercase,
+    hasLowercase,
+    hasNumber,
+    hasSpecial,
+    error,
+  };
+}
+
 export function hashPassword(password: string, existingSalt?: string) {
   const salt = existingSalt || crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(password, salt, 64).toString('hex');

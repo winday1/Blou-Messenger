@@ -5,6 +5,7 @@ import {
   Check,
   CheckCircle2,
   ChevronRight,
+  Copy,
   Eye,
   EyeOff,
   Loader2,
@@ -167,23 +168,29 @@ function validateBirthDate(dayStr: string, monthStr: string, yearStr: string): {
   return { valid: true, iso };
 }
 
-function evaluatePasswordStrength(pw: string): {
-  score: 0 | 1 | 2 | 3 | 4;
-  label: string;
-  checks: { length: boolean; caseMix: boolean; digit: boolean; special: boolean };
-} {
-  const checks = {
-    length: pw.length >= 8,
-    caseMix: /[a-z]/.test(pw) && /[A-Z]/.test(pw),
-    digit: /\d/.test(pw),
-    special: /[^a-zA-Z0-9]/.test(pw),
+export interface PasswordCriteria {
+  minLength: boolean;
+  uppercase: boolean;
+  lowercase: boolean;
+  number: boolean;
+  special: boolean;
+  allValid: boolean;
+}
+
+export function evaluatePasswordCriteria(pw: string): PasswordCriteria {
+  const minLength = pw.length >= 8;
+  const uppercase = /[A-Z]/.test(pw);
+  const lowercase = /[a-z]/.test(pw);
+  const number = /[0-9]/.test(pw);
+  const special = /[@#$%&!*?_\-]/.test(pw);
+  return {
+    minLength,
+    uppercase,
+    lowercase,
+    number,
+    special,
+    allValid: minLength && uppercase && lowercase && number && special,
   };
-  const passed = [checks.length, checks.caseMix, checks.digit, checks.special].filter(Boolean).length;
-  if (!pw) return { score: 0, label: '', checks };
-  if (pw.length < 8 || passed <= 1) return { score: 1, label: 'Faible', checks };
-  if (passed === 2) return { score: 2, label: 'Moyen', checks };
-  if (passed === 3) return { score: 3, label: 'Fort', checks };
-  return { score: 4, label: 'Très fort', checks };
 }
 
 export function clearSignupDraft() {
@@ -307,6 +314,7 @@ export function RegistrationFlow({ onBackToLogin }: RegistrationFlowProps) {
     user: UserProfile;
     settings: UserSettings;
   } | null>(null);
+  const [idCopied, setIdCopied] = useState(false);
 
   useEffect(() => {
     apiFetch<SupabaseRuntimeConfig>('/api/auth/supabase-config')
@@ -454,7 +462,7 @@ export function RegistrationFlow({ onBackToLogin }: RegistrationFlowProps) {
     [birthDay, birthMonth, birthYear]
   );
 
-  const passwordStrength = useMemo(() => evaluatePasswordStrength(password), [password]);
+  const passwordCriteria = useMemo(() => evaluatePasswordCriteria(password), [password]);
 
   const filteredCountries = useMemo(() => {
     const q = normalizeText(countrySearch);
@@ -594,7 +602,7 @@ export function RegistrationFlow({ onBackToLogin }: RegistrationFlowProps) {
       case 9:
         return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
       case 10:
-        return password.length >= 8 && password === confirmPassword;
+        return passwordCriteria.allValid && Boolean(confirmPassword) && password === confirmPassword;
       case 11:
         return otpCode.length === otpLength && /^\d+$/.test(otpCode);
       case 12:
@@ -615,6 +623,7 @@ export function RegistrationFlow({ onBackToLogin }: RegistrationFlowProps) {
     usernameStatus,
     email,
     password,
+    passwordCriteria.allValid,
     confirmPassword,
     otpCode,
     usernameConflictInStep12,
@@ -729,8 +738,28 @@ export function RegistrationFlow({ onBackToLogin }: RegistrationFlowProps) {
     }
 
     if (step === 10) {
-      if (password.length < 8) {
+      if (!passwordCriteria.minLength) {
         setError('Le mot de passe doit contenir au moins 8 caractères.');
+        return;
+      }
+      if (!passwordCriteria.uppercase) {
+        setError('Le mot de passe doit contenir au moins une lettre majuscule (A-Z).');
+        return;
+      }
+      if (!passwordCriteria.lowercase) {
+        setError('Le mot de passe doit contenir au moins une lettre minuscule (a-z).');
+        return;
+      }
+      if (!passwordCriteria.number) {
+        setError('Le mot de passe doit contenir au moins un chiffre (0-9).');
+        return;
+      }
+      if (!passwordCriteria.special) {
+        setError('Le mot de passe doit obligatoirement contenir au moins un symbole spécial parmi : @ # $ % & ! * ? _ -');
+        return;
+      }
+      if (!confirmPassword) {
+        setError('Veuillez confirmer votre mot de passe.');
         return;
       }
       if (password !== confirmPassword) {
@@ -995,11 +1024,11 @@ export function RegistrationFlow({ onBackToLogin }: RegistrationFlowProps) {
 
     if (step === 10 && sbConfig.configured) {
       const pwKey = `${email.trim().toLowerCase()}::${password}::${confirmPassword}`;
-      if (password.length >= 8 && password === confirmPassword && lastAutoPasswordKeyRef.current !== pwKey) {
+      if (passwordCriteria.allValid && Boolean(confirmPassword) && password === confirmPassword && lastAutoPasswordKeyRef.current !== pwKey) {
         const t = window.setTimeout(() => {
           lastAutoPasswordKeyRef.current = pwKey;
           handleNextRef.current();
-        }, 650);
+        }, 750);
         return () => clearTimeout(t);
       }
     }

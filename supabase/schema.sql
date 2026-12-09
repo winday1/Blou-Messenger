@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS public.profiles (
 );
 
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS birth_date DATE;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS avatar_storage_path TEXT;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS avatar_storage_path TEXT;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_username_ci ON public.profiles (LOWER(username));
 CREATE INDEX IF NOT EXISTS idx_profiles_name_trgm ON public.profiles USING gin ((first_name || ' ' || last_name) gin_trgm_ops);
@@ -360,12 +362,13 @@ CREATE POLICY "reports_insert_own" ON public.user_reports FOR INSERT TO authenti
 -- Conversations & messages: strict membership gate
 CREATE POLICY "conversations_member_select" ON public.conversations FOR SELECT TO authenticated USING (public.is_conversation_member(id));
 CREATE POLICY "conversations_auth_insert" ON public.conversations FOR INSERT TO authenticated WITH CHECK (auth.uid() = created_by);
+CREATE POLICY "conversations_member_update" ON public.conversations FOR UPDATE TO authenticated USING (public.is_conversation_member(id)) WITH CHECK (public.is_conversation_member(id));
 CREATE POLICY "conv_members_select" ON public.conversation_members FOR SELECT TO authenticated USING (public.is_conversation_member(conversation_id));
 CREATE POLICY "conv_members_insert" ON public.conversation_members FOR INSERT TO authenticated WITH CHECK (auth.uid() = user_id OR public.is_conversation_member(conversation_id));
 
 CREATE POLICY "messages_member_select" ON public.messages FOR SELECT TO authenticated USING (public.is_conversation_member(conversation_id));
 CREATE POLICY "messages_member_insert" ON public.messages FOR INSERT TO authenticated WITH CHECK (auth.uid() = sender_id AND public.is_conversation_member(conversation_id));
-CREATE POLICY "messages_sender_update" ON public.messages FOR UPDATE TO authenticated USING (auth.uid() = sender_id);
+CREATE POLICY "messages_sender_update" ON public.messages FOR UPDATE TO authenticated USING (auth.uid() = sender_id) WITH CHECK (auth.uid() = sender_id);
 
 CREATE POLICY "reactions_member" ON public.message_reactions FOR ALL TO authenticated
   USING (EXISTS (SELECT 1 FROM public.messages m WHERE m.id = message_id AND public.is_conversation_member(m.conversation_id)));
@@ -926,9 +929,10 @@ ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS blou_id TEXT;
 
 DO $$
 BEGIN
+  ALTER TABLE public.profiles DROP CONSTRAINT IF EXISTS profiles_blou_id_format;
   ALTER TABLE public.profiles
     ADD CONSTRAINT profiles_blou_id_format
-    CHECK (blou_id IS NULL OR blou_id ~ '^BLU-[A-Z0-9]{4}-[A-Z0-9]{4}$');
+    CHECK (blou_id IS NULL OR blou_id ~ '^(BLOU-[0-9]{6}|BLOU-[A-Z0-9]{6}|BLU-[A-Z0-9]{4}-[A-Z0-9]{4})$');
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
@@ -947,24 +951,12 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 AS $$
 DECLARE
-  alphabet CONSTANT TEXT := '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-  bytes BYTEA;
-  part1 TEXT := '';
-  part2 TEXT := '';
   candidate TEXT;
-  i INTEGER;
+  num INT;
 BEGIN
   LOOP
-    bytes := gen_random_bytes(8);
-    part1 := '';
-    part2 := '';
-    FOR i IN 0..3 LOOP
-      part1 := part1 || substr(alphabet, (get_byte(bytes, i) % 36) + 1, 1);
-    END LOOP;
-    FOR i IN 4..7 LOOP
-      part2 := part2 || substr(alphabet, (get_byte(bytes, i) % 36) + 1, 1);
-    END LOOP;
-    candidate := 'BLU-' || part1 || '-' || part2;
+    num := floor(random() * (999999 - 100000 + 1) + 100000)::INT;
+    candidate := 'BLOU-' || num::TEXT;
     EXIT WHEN NOT EXISTS (
       SELECT 1 FROM public.profiles WHERE UPPER(blou_id) = UPPER(candidate)
     );
@@ -1020,3 +1012,29 @@ BEGIN
 END $$;
 
 ALTER TABLE public.profiles ALTER COLUMN blou_id SET NOT NULL;
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime') THEN
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.profiles; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.conversations; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.conversation_members; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.messages; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.message_reactions; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.message_receipts; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.attachments; EXCEPTION WHEN duplicate_object THEN NULL; END;
+  END IF;
+END $$;
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime') THEN
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.profiles; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.conversations; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.conversation_members; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.messages; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.message_reactions; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.message_receipts; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN ALTER PUBLICATION supabase_realtime ADD TABLE public.attachments; EXCEPTION WHEN duplicate_object THEN NULL; END;
+  END IF;
+END $$;

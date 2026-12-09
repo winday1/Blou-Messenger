@@ -4,6 +4,8 @@ import type {
   LiveOverviewPayload,
   LiveSession,
   LiveStatus,
+  LiveStory,
+  LiveUserBadge,
   LiveVisibility,
 } from '../../types/blou';
 import { apiFetch, uploadMediaFile } from '../api';
@@ -22,6 +24,13 @@ export interface CreateLivePayload {
   scheduledFor?: string | null;
   timezone?: string;
   startImmediately?: boolean;
+}
+
+export interface CreateStoryPayload {
+  file?: File | null;
+  mediaType?: 'image' | 'video' | 'text';
+  caption?: string;
+  bgStyle?: 'noir' | 'slate' | 'light';
 }
 
 export const LiveService = {
@@ -138,4 +147,66 @@ export const LiveService = {
       { method: 'POST' }
     );
   },
+
+  async sendCheer(
+    liveId: string,
+    points: 10 | 25 | 50 | 100 = 10,
+    label = '★'
+  ): Promise<{
+    id: string;
+    liveId: string;
+    senderId: string;
+    senderName: string;
+    points: number;
+    label: string;
+    cheerTotal: number;
+    creatorBadge: LiveUserBadge;
+  }> {
+    return apiFetch(`/api/live/sessions/${liveId}/cheers`, {
+      method: 'POST',
+      body: JSON.stringify({ points, label }),
+    });
+  },
+
+  async listStories(): Promise<LiveStory[]> {
+    const res = await apiFetch<{ stories: LiveStory[] }>('/api/live/stories');
+    return res.stories;
+  },
+
+  async createStory(payload: CreateStoryPayload): Promise<LiveStory> {
+    let mediaUrl: string | null = null;
+    let mediaType: 'image' | 'video' | 'text' = payload.mediaType || 'image';
+
+    if (payload.file) {
+      const uploaded = await uploadMediaFile(payload.file);
+      mediaUrl = uploaded.url;
+      mediaType = uploaded.mimeType.startsWith('video/') ? 'video' : 'image';
+    } else {
+      mediaType = 'text';
+    }
+
+    const res = await apiFetch<{ story: LiveStory }>('/api/live/stories', {
+      method: 'POST',
+      body: JSON.stringify({
+        mediaUrl,
+        mediaType,
+        caption: payload.caption || '',
+        bgStyle: payload.bgStyle || 'noir',
+      }),
+    });
+    return res.story;
+  },
+
+  async viewStory(storyId: string): Promise<{ isViewed: boolean; viewCount: number }> {
+    return apiFetch(`/api/live/stories/${storyId}/view`, { method: 'POST' });
+  },
+
+  async likeStory(storyId: string): Promise<{ isLiked: boolean; likesCount: number }> {
+    return apiFetch(`/api/live/stories/${storyId}/like`, { method: 'POST' });
+  },
+
+  async deleteStory(storyId: string): Promise<void> {
+    await apiFetch(`/api/live/stories/${storyId}`, { method: 'DELETE' });
+  },
 };
+
